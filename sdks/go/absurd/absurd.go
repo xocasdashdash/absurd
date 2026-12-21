@@ -659,7 +659,7 @@ func (c *Client) EmitEvent(ctx context.Context, queueName, eventName string, pay
 
 // Spawn enqueues a task using the client's database handle.
 func (c *Client) Spawn(ctx context.Context, taskName string, params any, options ...SpawnOptions) (SpawnResult, error) {
-	return c.spawn(ctx, c.db, taskName, params, options...)
+	return c.spawn(ctx, c.db, nil, "", taskName, params, options...)
 }
 
 // Querier is the database handle accepted by [Client.SpawnTx]. It is
@@ -677,7 +677,7 @@ func (c *Client) SpawnTx(ctx context.Context, tx Querier, taskName string, param
 	if isNilQuerier(tx) {
 		return SpawnResult{}, fmt.Errorf("transaction must not be nil")
 	}
-	return c.spawn(ctx, tx, taskName, params, options...)
+	return c.spawn(ctx, tx, nil, "", taskName, params, options...)
 }
 
 func isNilQuerier(q Querier) bool {
@@ -688,7 +688,7 @@ func isNilQuerier(q Querier) bool {
 	return v.Kind() == reflect.Pointer && v.IsNil()
 }
 
-func (c *Client) spawn(ctx context.Context, queryer Querier, taskName string, params any, options ...SpawnOptions) (SpawnResult, error) {
+func (c *Client) spawn(ctx context.Context, queryer Querier, parent *TaskContext, stepName, taskName string, params any, options ...SpawnOptions) (SpawnResult, error) {
 	opts := cloneSpawnOptions(first(options))
 	if c.hooks.BeforeSpawn != nil {
 		var err error
@@ -717,11 +717,21 @@ func (c *Client) spawn(ctx context.Context, queryer Querier, taskName string, pa
 		return SpawnResult{}, err
 	}
 
-	row := queryer.QueryRowContext(ctx, `SELECT task_id, run_id, attempt, created
+	var row *sql.Row
+	if parent == nil {
+		row = queryer.QueryRowContext(ctx, `SELECT task_id, run_id, attempt, created
        FROM absurd.spawn_task($1, $2, $3, $4)`, validatedQueue, taskName, string(paramsRaw), string(spawnOptsRaw))
+	} else {
+		if validatedQueue != parent.queueName {
+			return SpawnResult{}, fmt.Errorf("child must use parent queue %q", parent.queueName)
+		}
+		row = queryer.QueryRowContext(ctx, `SELECT task_id, run_id, attempt, created
+          FROM absurd.spawn_child($1,$2,$3,nullif($4,'')::uuid,$5,$6,$7,$8)`,
+			validatedQueue, parent.taskID, parent.claim.runID, parent.claim.token, stepName, taskName, string(paramsRaw), string(spawnOptsRaw))
+	}
 	var result SpawnResult
 	if err := row.Scan(&result.TaskID, &result.RunID, &result.Attempt, &result.Created); err != nil {
-		return SpawnResult{}, err
+		return SpawnResult{}, mapTaskStateError(err)
 	}
 	return result, nil
 }
