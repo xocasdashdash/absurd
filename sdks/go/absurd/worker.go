@@ -387,7 +387,7 @@ func (c *Client) executeTask(ctx context.Context, task claimedTask, claimTimeout
 				failTaskRun(completionCtx, c.db, c.queueName, task.claim, err),
 			)
 		}
-		return err
+		return swallowTerminalTaskStateError(mapTaskStateError(err))
 	}
 	execute := func() (any, error) {
 		return registration.handler(taskCtx, task.ParamsRaw)

@@ -544,8 +544,8 @@ def _normalize_event_timeout(timeout: Optional[float]) -> Optional[int]:
 
 
 def _normalize_result_timeout_ms(timeout: Optional[float]) -> Optional[float]:
-    """Normalize result polling timeouts consistently across sync and async."""
-    if timeout is None or timeout == 0:
+    """A zero result timeout polls once, unlike an unbounded event wait."""
+    if timeout is None:
         return None
     if not math.isfinite(timeout):
         raise ValueError("timeout must be a finite number")
@@ -725,16 +725,25 @@ def _create_task_context(
     codec.configure(cursor)
     cursor.execute(
         """SELECT checkpoint_name, state, status, owner_run_id, updated_at
-            FROM absurd.get_task_checkpoint_states(%s, %s, %s)""",
-        (queue_name, task["task_id"], task["run_id"]),
+            FROM absurd.get_task_checkpoint_states(%s, %s, %s, %s)""",
+        (queue_name, task["task_id"], task["run_id"], task.get("claim_token")),
     )
-    cache = {row["checkpoint_name"]: row["state"] for row in cursor.fetchall()}
+    rows = cursor.fetchall()
     ctx = object.__new__(TaskContext)
     ctx.task_id = task_id
     ctx._conn = conn
     ctx._queue_name = queue_name
     ctx._task = task
-    ctx._checkpoint_cache = cache
+    ctx._checkpoint_cache = {
+        row["checkpoint_name"]: row["state"]
+        for row in rows
+        if row["status"] == "committed"
+    }
+    ctx._event_cache = {
+        row["checkpoint_name"]: (row["status"], row["state"])
+        for row in rows
+        if row["status"] in ("event_payload", "event_timeout")
+    }
     ctx._codec = codec
     ctx._claim_timeout = claim_timeout
     ctx._step_name_counter = {}
@@ -754,17 +763,25 @@ async def _create_async_task_context(
     codec.configure(cursor)
     await cursor.execute(
         """SELECT checkpoint_name, state, status, owner_run_id, updated_at
-            FROM absurd.get_task_checkpoint_states(%s, %s, %s)""",
-        (queue_name, task["task_id"], task["run_id"]),
+            FROM absurd.get_task_checkpoint_states(%s, %s, %s, %s)""",
+        (queue_name, task["task_id"], task["run_id"], task.get("claim_token")),
     )
     rows = await cursor.fetchall()
-    cache = {row["checkpoint_name"]: row["state"] for row in rows}
     ctx = object.__new__(AsyncTaskContext)
     ctx.task_id = task_id
     ctx._conn = conn
     ctx._queue_name = queue_name
     ctx._task = task
-    ctx._checkpoint_cache = cache
+    ctx._checkpoint_cache = {
+        row["checkpoint_name"]: row["state"]
+        for row in rows
+        if row["status"] == "committed"
+    }
+    ctx._event_cache = {
+        row["checkpoint_name"]: (row["status"], row["state"])
+        for row in rows
+        if row["status"] in ("event_payload", "event_timeout")
+    }
     ctx._codec = codec
     ctx._claim_timeout = claim_timeout
     ctx._step_name_counter = {}
@@ -779,6 +796,7 @@ class TaskContext:
     _queue_name: str
     _task: ClaimedTask
     _checkpoint_cache: Dict[str, JsonValue]
+    _event_cache: Dict[str, tuple[str, JsonValue]]
     _codec: _JsonCodec
     _claim_timeout: int
     _step_name_counter: Dict[str, int]
@@ -921,7 +939,13 @@ class TaskContext:
         None and zero wait indefinitely. A negative timeout resolves immediately.
         """
         step_name = step_name or f"$awaitEvent:{event_name}"
+        seconds = _normalize_event_timeout(timeout)
         checkpoint_name = self._get_checkpoint_name(step_name)
+        recorded = self._event_cache.get(checkpoint_name)
+        if recorded is not None:
+            if recorded[0] == "event_timeout":
+                raise TimeoutError(f'Timed out waiting for event "{event_name}"')
+            return recorded[1]
         cursor = self._conn.cursor(row_factory=dict_row)
         self._codec.configure(cursor)
         with _task_state_exception_handling():
@@ -936,7 +960,7 @@ class TaskContext:
                     self._task["run_id"],
                     checkpoint_name,
                     event_name,
-                    _normalize_event_timeout(timeout),
+                    seconds,
                 ),
             )
 
@@ -1090,6 +1114,7 @@ class AsyncTaskContext:
     _queue_name: str
     _task: ClaimedTask
     _checkpoint_cache: Dict[str, JsonValue]
+    _event_cache: Dict[str, tuple[str, JsonValue]]
     _codec: _JsonCodec
     _claim_timeout: int
     _step_name_counter: Dict[str, int]
@@ -1192,7 +1217,13 @@ class AsyncTaskContext:
         None and zero wait indefinitely. A negative timeout resolves immediately.
         """
         step_name = step_name or f"$awaitEvent:{event_name}"
+        seconds = _normalize_event_timeout(timeout)
         checkpoint_name = self._get_checkpoint_name(step_name)
+        recorded = self._event_cache.get(checkpoint_name)
+        if recorded is not None:
+            if recorded[0] == "event_timeout":
+                raise TimeoutError(f'Timed out waiting for event "{event_name}"')
+            return recorded[1]
         cursor = self._conn.cursor(row_factory=dict_row)
         self._codec.configure(cursor)
         with _task_state_exception_handling():
@@ -1207,7 +1238,7 @@ class AsyncTaskContext:
                     self._task["run_id"],
                     checkpoint_name,
                     event_name,
-                    _normalize_event_timeout(timeout),
+                    seconds,
                 ),
             )
 
@@ -1945,9 +1976,13 @@ class Absurd(_AbsurdBase):
                 pass
             return
 
-        ctx = _create_task_context(
-            task["task_id"], self._conn, queue_name, task, claim_timeout, self._codec
-        )
+        try:
+            with _task_state_exception_handling():
+                ctx = _create_task_context(
+                    task["task_id"], self._conn, queue_name, task, claim_timeout, self._codec
+                )
+        except _TerminalRunError:
+            return
 
         # Set contextvar and execute with optional wrap hook
         token = _current_task_context.set(ctx)
@@ -2522,9 +2557,13 @@ class AsyncAbsurd(_AbsurdBase):
                 pass
             return
 
-        ctx = await _create_async_task_context(
-            task["task_id"], self._conn, queue_name, task, claim_timeout, self._codec
-        )
+        try:
+            with _task_state_exception_handling():
+                ctx = await _create_async_task_context(
+                    task["task_id"], self._conn, queue_name, task, claim_timeout, self._codec
+                )
+        except _TerminalRunError:
+            return
 
         # Set contextvar and execute with optional wrap hook
         token = _current_task_context.set(ctx)

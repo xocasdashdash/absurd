@@ -268,6 +268,7 @@ export class TaskContext {
   /** The name of the queue the task was claimed from. */
   readonly queueName: string;
   private readonly task: ClaimedTask;
+  private readonly eventCache: Map<string, CheckpointRow>;
   private readonly checkpointCache: Map<string, JsonValue>;
   private readonly claimTimeout: number;
   private readonly onLeaseExtended: (leaseSeconds: number) => void;
@@ -279,6 +280,7 @@ export class TaskContext {
     queueName: string,
     task: ClaimedTask,
     checkpointCache: Map<string, JsonValue>,
+    eventCache: Map<string, CheckpointRow>,
     claimTimeout: number,
     onLeaseExtended: (leaseSeconds: number) => void,
   ) {
@@ -288,6 +290,7 @@ export class TaskContext {
     this.queueName = queueName;
     this.task = task;
     this.checkpointCache = checkpointCache;
+    this.eventCache = eventCache;
     this.claimTimeout = claimTimeout;
     this.onLeaseExtended = onLeaseExtended;
   }
@@ -333,12 +336,17 @@ export class TaskContext {
       args;
     const result = await con.query<CheckpointRow>(
       `SELECT checkpoint_name, state, status, owner_run_id, updated_at
-       FROM absurd.get_task_checkpoint_states($1, $2, $3)`,
-      [queueName, task.task_id, task.run_id],
+       FROM absurd.get_task_checkpoint_states($1, $2, $3, $4)`,
+      [queueName, task.task_id, task.run_id, task.claim_token ?? null],
     );
     const cache = new Map<string, JsonValue>();
+    const events = new Map<string, CheckpointRow>();
     for (const row of result.rows) {
-      cache.set(row.checkpoint_name, row.state);
+      if (row.status === "event_timeout" || row.status === "event_payload") {
+        events.set(row.checkpoint_name, row);
+      } else {
+        cache.set(row.checkpoint_name, row.state);
+      }
     }
     return new TaskContext(
       log,
@@ -347,6 +355,7 @@ export class TaskContext {
       queueName,
       task,
       cache,
+      events,
       claimTimeout,
       onLeaseExtended,
     );
@@ -523,6 +532,13 @@ export class TaskContext {
       }
     }
     const checkpointName = this.getCheckpointName(stepName);
+    const recorded = this.eventCache.get(checkpointName);
+    if (recorded?.status === "event_timeout") {
+      throw new TimeoutError(`Timed out waiting for event "${eventName}"`);
+    }
+    if (recorded) {
+      return recorded.state;
+    }
     const result = await queryClaim(
       this.con,
       this.task,
@@ -1309,15 +1325,21 @@ export class Absurd {
     };
 
     const registration = this.registry.get(task.task_name);
-    const ctx = await TaskContext.create({
-      log: this.log,
-      taskID: task.task_id,
-      con: this.con,
-      queueName: this.queueName,
-      task: task,
-      claimTimeout,
-      onLeaseExtended: scheduleLeaseTimers,
-    });
+    let ctx: TaskContext;
+    try {
+      ctx = await TaskContext.create({
+        log: this.log,
+        taskID: task.task_id,
+        con: this.con,
+        queueName: this.queueName,
+        task: task,
+        claimTimeout,
+        onLeaseExtended: scheduleLeaseTimers,
+      });
+    } catch (err) {
+      if (isTaskStateTerminalError(mapTaskStateError(err))) return;
+      throw err;
+    }
     scheduleLeaseTimers(claimTimeout);
 
     try {
@@ -1552,7 +1574,7 @@ function isTerminalTaskState(state: TaskResultState): boolean {
 }
 
 function normalizeTimeoutSecondsToMs(timeoutSeconds?: number): number | null {
-  if (timeoutSeconds === undefined || timeoutSeconds === 0) {
+  if (timeoutSeconds === undefined) {
     return null;
   }
   if (typeof timeoutSeconds !== "number" || !Number.isFinite(timeoutSeconds)) {

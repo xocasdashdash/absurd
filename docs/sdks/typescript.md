@@ -137,8 +137,8 @@ const snapshot = await app.fetchTaskResult(taskID);
 ### `app.awaitTaskResult(taskID, options?)`
 
 Polls with bounded exponential backoff (50ms up to 1s) until the task reaches
-a terminal state (`completed`, `failed`, `cancelled`). An unset or zero timeout
-waits indefinitely, a negative timeout throws `TimeoutError` immediately, and
+a terminal state (`completed`, `failed`, `cancelled`). An unset timeout
+waits indefinitely. Zero or negative timeouts check once before timing out, and
 a positive timeout bounds the wait. `NaN` and infinities are invalid.
 
 ```typescript

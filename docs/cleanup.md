@@ -51,6 +51,11 @@ it is created. Cleanup processes eligible tasks in task ID order, up to the
 batch limit. It uses the creation time encoded in UUIDv7 task IDs to skip
 tasks too new to have expired.
 
+Event cleanup removes expired emissions and unused placeholders. A pending
+wait protects its event row. A cancelled task with an indefinite wait may
+therefore need task cleanup before event cleanup can reclaim its placeholder.
+Cleanup skips locked events and a later pass can revisit them.
+
 ## Partitioned Queue Lifecycle
 
 For partitioned queues, cleanup is only one piece of retention.

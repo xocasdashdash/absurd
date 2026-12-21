@@ -111,3 +111,34 @@ def test_event_resume_rotates_even_without_a_timeout(client):
         "select * from absurd.await_event('claims', %s, %s, 'step', 'ready', null, %s)",
         (task.task_id, run, current),
     ).fetchone() == (False, 42)
+
+
+def test_event_preload_requires_current_claim(client):
+    client.create_queue("claims")
+    conn = client.conn
+    task = client.spawn_task("claims", "task")
+    run, token = _claim(conn, True)
+    conn.execute(
+        "select * from absurd.await_event_with_resolution('claims', %s, %s, 'step', 'x', 0, %s)",
+        (task.task_id, run, token),
+    )
+    conn.execute(
+        "select absurd.schedule_run('claims', %s, absurd.current_time(), %s)",
+        (run, token),
+    )
+    _, current = _claim(conn, True)
+    query = "select status from absurd.get_task_checkpoint_states('claims', %s, %s, %s)"
+    for stale in (None, token):
+        with pytest.raises(psycopg.Error) as exc, conn.transaction():
+            conn.execute(query, (task.task_id, run, stale))
+        assert exc.value.sqlstate == "AB004"
+    assert conn.execute(query, (task.task_id, run, current)).fetchall() == [
+        ("event_timeout",)
+    ]
+    assert (
+        conn.execute(
+            "select * from absurd.get_task_checkpoint_states('claims', %s, %s)",
+            (task.task_id, run),
+        ).fetchall()
+        == []
+    )

@@ -74,8 +74,9 @@ def test_await_task_result_timeout_validation_and_cancellation(
     client.create_queue()
     spawned = client.spawn("never-finishes", {}, queue=queue)
 
-    with pytest.raises(TimeoutError):
-        client.await_task_result(spawned["task_id"], timeout=-1)
+    for timeout in (0, -1):
+        with pytest.raises(TimeoutError):
+            client.await_task_result(spawned["task_id"], timeout=timeout)
     for invalid in (float("nan"), float("inf")):
         with pytest.raises(ValueError, match="finite"):
             client.await_task_result(spawned["task_id"], timeout=invalid)
