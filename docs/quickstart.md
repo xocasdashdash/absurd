@@ -231,7 +231,7 @@ The important part is the failure story:
         "log"
         "time"
 
-        "github.com/earendil-works/absurd/sdks/go/absurd"
+        "github.com/xocasdashdash/absurd/sdks/go/absurd"
         _ "github.com/jackc/pgx/v5/stdlib"
     )
 
@@ -509,7 +509,7 @@ store, inspect later, or await.
         "log"
         "time"
 
-        "github.com/earendil-works/absurd/sdks/go/absurd"
+        "github.com/xocasdashdash/absurd/sdks/go/absurd"
         _ "github.com/jackc/pgx/v5/stdlib"
     )
 
@@ -668,7 +668,7 @@ activation event from another terminal.
         "log"
         "time"
 
-        "github.com/earendil-works/absurd/sdks/go/absurd"
+        "github.com/xocasdashdash/absurd/sdks/go/absurd"
         _ "github.com/jackc/pgx/v5/stdlib"
     )
 

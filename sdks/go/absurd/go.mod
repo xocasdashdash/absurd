@@ -1,4 +1,4 @@
-module github.com/earendil-works/absurd/sdks/go/absurd
+module github.com/xocasdashdash/absurd/sdks/go/absurd
 
 go 1.25.0
 

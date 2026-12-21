@@ -16,13 +16,13 @@ The API is intentionally Go-shaped:
 ## Installation
 
 ```bash
-go get github.com/earendil-works/absurd/sdks/go/absurd@latest
+go get github.com/xocasdashdash/absurd/sdks/go/absurd@go-durable-events
 ```
 
 Then import it:
 
 ```go
-import "github.com/earendil-works/absurd/sdks/go/absurd"
+import "github.com/xocasdashdash/absurd/sdks/go/absurd"
 ```
 
 Before using the SDK, initialize the Absurd schema in Postgres and create at
@@ -40,7 +40,7 @@ import (
     "log"
     "os"
 
-    "github.com/earendil-works/absurd/sdks/go/absurd"
+    "github.com/xocasdashdash/absurd/sdks/go/absurd"
     _ "github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -67,7 +67,7 @@ import (
     "log"
     "os"
 
-    "github.com/earendil-works/absurd/sdks/go/absurd"
+    "github.com/xocasdashdash/absurd/sdks/go/absurd"
     _ "github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -182,7 +182,7 @@ import (
     "context"
     "log"
 
-    "github.com/earendil-works/absurd/sdks/go/absurd"
+    "github.com/xocasdashdash/absurd/sdks/go/absurd"
     _ "github.com/jackc/pgx/v5/stdlib"
 )
 

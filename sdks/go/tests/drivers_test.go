@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/earendil-works/absurd/sdks/go/absurd"
+	"github.com/xocasdashdash/absurd/sdks/go/absurd"
 )
 
 func TestPopularPostgresDriversWithSharedDBHandle(t *testing.T) {

@@ -1,9 +1,9 @@
-module github.com/earendil-works/absurd/sdks/go/tests
+module github.com/xocasdashdash/absurd/sdks/go/tests
 
 go 1.25.0
 
 require (
-	github.com/earendil-works/absurd/sdks/go/absurd v0.0.0
+	github.com/xocasdashdash/absurd/sdks/go/absurd v0.0.0
 	github.com/jackc/pgx/v5 v5.9.2
 	github.com/lib/pq v1.10.9
 	github.com/testcontainers/testcontainers-go v0.41.0
@@ -73,4 +73,4 @@ require (
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
 
-replace github.com/earendil-works/absurd/sdks/go/absurd => ../absurd
+replace github.com/xocasdashdash/absurd/sdks/go/absurd => ../absurd

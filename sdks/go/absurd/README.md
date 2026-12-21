@@ -21,7 +21,7 @@ records every step and decision.
 ## Installation
 
 ```bash
-go get github.com/earendil-works/absurd/sdks/go/absurd@latest
+go get github.com/xocasdashdash/absurd/sdks/go/absurd@go-durable-events
 ```
 
 ## Prerequisites
@@ -55,7 +55,7 @@ import (
 	"context"
 	"log"
 
-	"github.com/earendil-works/absurd/sdks/go/absurd"
+	"github.com/xocasdashdash/absurd/sdks/go/absurd"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 

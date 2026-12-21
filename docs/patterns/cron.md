@@ -111,7 +111,7 @@ replicas) collapse into a single Absurd task.
         "log"
         "time"
 
-        "github.com/earendil-works/absurd/sdks/go/absurd"
+        "github.com/xocasdashdash/absurd/sdks/go/absurd"
         "github.com/robfig/cron/v3"
     )
 

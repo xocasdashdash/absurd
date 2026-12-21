@@ -8,7 +8,7 @@ This directory intentionally contains multiple Go modules:
 Keeping the SDK in `sdks/go/absurd` ensures the package import name is:
 
 ```go
-import "github.com/earendil-works/absurd/sdks/go/absurd"
+import "github.com/xocasdashdash/absurd/sdks/go/absurd"
 ```
 
 instead of importing a package named `go`.

@@ -119,7 +119,7 @@ npm install absurd-sdk
 uv add absurd-sdk
 
 # Go
-go get github.com/earendil-works/absurd/sdks/go/absurd@latest
+go get github.com/xocasdashdash/absurd/sdks/go/absurd@go-durable-events
 ```
 
 <div style="text-align: center" align="center">

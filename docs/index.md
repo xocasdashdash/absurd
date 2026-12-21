@@ -107,7 +107,7 @@ them race-free.
         "context"
         "log"
 
-        "github.com/earendil-works/absurd/sdks/go/absurd"
+        "github.com/xocasdashdash/absurd/sdks/go/absurd"
         _ "github.com/jackc/pgx/v5/stdlib"
     )
 

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/earendil-works/absurd/sdks/go/absurd"
+	"github.com/xocasdashdash/absurd/sdks/go/absurd"
 )
 
 func setFakeNow(t *testing.T, db *sql.DB, ts *time.Time) {
