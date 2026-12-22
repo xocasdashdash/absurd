@@ -4,6 +4,8 @@ This contains the changes between releases.
 
 # Unreleased
 
+* Added task-scoped FIFO inboxes with deduplicated sends, replayable receives and transactional wakeups in PostgreSQL and Go. Apply the SQL migration before upgrading workers. No inbox backfill is required.
+
 * Added same-queue transactional child spawns and joins for SQL and Go. Upgrade the SQL functions before starting new Go workers. Existing unrelated tasks need no backfill.
 
 * Made event wait resolution durable per `(task, step)`: payload (including JSON `null`) and timeout are distinct recorded outcomes, replay/retry reuses the original deadline, and emit-versus-timeout races use first-recorded-resolution-wins semantics. Added `await_event_with_resolution` for SDKs while retaining the two-column `await_event` compatibility wrappers. Existing queues are upgraded by the idempotent `0.5.1-main` migration; historical timeouts that older versions did not record cannot be reconstructed.
