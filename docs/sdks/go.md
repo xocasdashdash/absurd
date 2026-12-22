@@ -623,6 +623,48 @@ if err := absurd.EmitEvent(
 }
 ```
 
+## Task inboxes
+
+For a sequence of messages to one task, send each with a producer-assigned
+ID. Keep that ID stable across retries, including ambiguous network failures.
+
+```go
+receipt, err := app.SendMessage(ctx, app.QueueName(), taskID, "shipment-42",
+    map[string]string{"status": "shipped"})
+```
+
+The receipt has a one-based `Sequence` and a `Created` flag. PostgreSQL
+serializes concurrent senders on the active run. The sequence reflects
+that order, independent of client clocks. Reusing an ID with equal JSONB
+returns the original sequence. Conflicting data fails. The ID is scoped to
+the queue and task. New messages require an active target. A send racing
+an attempt change may get SQLSTATE 40001. Retry that transaction with the
+same ID. A successful send confirms storage only. A task may finish with
+unread mail.
+
+Inside the task handler, use a unique deterministic step name per receive.
+
+```go
+message, err := absurd.ReceiveMessage(ctx, "shipment-update-1")
+if err != nil {
+    return nil, err
+}
+return message.Payload, nil
+```
+
+Each task has one FIFO stream. Receiving suspends indefinitely when empty.
+A send wakes only an inbox waiter. Each receive binds one envelope
+(`ID`, `Sequence`, raw JSON `Payload`) to its step. Recurring calls with
+the same step return that envelope, including after a retry or crash.
+Keep external effects idempotent. Binding a message does not commit an
+external effect. IDs and step names must be nonblank and at most 512 bytes.
+SQL NULL is rejected. JSON null is a valid payload.
+
+Apply the SQL migration before starting these workers. Inbox rows are
+created lazily. Task cleanup or queue deletion removes the cursor,
+deduplication keys and retained messages. The Go worker preloads consumed
+envelopes on replay. Bound message sizes and workflow length accordingly.
+
 ## Events
 
 Emit events from outside a task handler:

@@ -37,6 +37,7 @@ type TaskContext struct {
 	eventCache      map[string]json.RawMessage
 	children        map[string]SpawnResult
 	outcomes        map[string]json.RawMessage
+	inbox           map[string]json.RawMessage
 	stepNameCounter map[string]int
 }
 
@@ -66,6 +67,7 @@ func newTaskContext(parent context.Context, client *Client, queueName string, ta
 		eventCache:      make(map[string]json.RawMessage),
 		children:        make(map[string]SpawnResult),
 		outcomes:        make(map[string]json.RawMessage),
+		inbox:           make(map[string]json.RawMessage),
 		stepNameCounter: make(map[string]int),
 	}
 	taskCtx.Context = context.WithValue(parent, taskContextKey{}, taskCtx)
@@ -85,6 +87,8 @@ func newTaskContext(parent context.Context, client *Client, queueName string, ta
 			return nil, err
 		}
 		switch status {
+		case "inbox_message":
+			taskCtx.inbox[checkpointName] = json.RawMessage(state)
 		case "child_link":
 			var link struct {
 				TaskID  string          `json:"task_id"`

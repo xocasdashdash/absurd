@@ -1265,6 +1265,10 @@ begin
          order by t.task_id
          limit $2 for update of t skip locked
      ),
+     del_inboxes as (
+        delete from absurd.task_inboxes
+         where queue_name = $4 and task_id in (select task_id from to_delete)
+     ),
      del_children as (
         delete from absurd.task_children
          where queue_name = $4 and parent_task_id in (select task_id from to_delete)
@@ -3178,6 +3182,176 @@ begin
 end;
 $$;
 
+-- A task has one ordered inbox. The active run lock serializes appends,
+-- consumption, suspension, and terminal transitions. No polling sweep.
+create table if not exists absurd.task_inboxes (
+  queue_name text not null references absurd.queues(queue_name) on delete cascade,
+  task_id uuid not null,
+  sent bigint not null default 0,
+  consumed bigint not null default 0,
+  waiting_run_id uuid,
+  primary key (queue_name, task_id),
+  check (consumed between 0 and sent),
+  check (waiting_run_id is null or consumed = sent)
+);
+
+create table if not exists absurd.inbox_messages (
+  queue_name text not null,
+  task_id uuid not null,
+  seq bigint not null,
+  message_id text not null,
+  payload jsonb not null,
+  consumed_by text,
+  primary key (queue_name, task_id, seq),
+  unique (queue_name, task_id, message_id),
+  foreign key (queue_name, task_id) references absurd.task_inboxes on delete cascade
+);
+create unique index if not exists inbox_consumed_by
+  on absurd.inbox_messages (queue_name, task_id, consumed_by)
+  where consumed_by is not null;
+
+-- Producer operation. Like spawn_task, this can participate in the caller's
+-- transaction. An acknowledged ID remains retryable until task cleanup.
+create or replace function absurd.send_message (
+  p_queue_name text, p_task_id uuid, p_message_id text, p_payload jsonb
+)
+  returns table (seq bigint, created boolean)
+  language plpgsql
+as $$
+declare
+  v_run uuid;
+  v_state text;
+  v_seq bigint;
+  v_same boolean;
+  v_waiter uuid;
+begin
+  perform absurd.validate_queue_name(p_queue_name);
+  if p_message_id is null or p_message_id !~ '[^[:space:]]' or octet_length(p_message_id) > 512 then
+    raise exception 'Message ID must be nonblank and at most 512 bytes';
+  end if;
+  if p_payload is null then
+    raise exception 'SQL NULL is not a message payload. Use JSON null';
+  end if;
+
+  -- Run first, then task, matching cancel_task. A concurrent retry can
+  -- replace last_attempt_run while we wait. Never append against a stale run.
+  execute format(
+    'select r.run_id, r.state from absurd.%I r
+       join absurd.%I t on t.last_attempt_run = r.run_id and r.task_id = t.task_id
+      where t.task_id = $1 and r.state in (''pending'', ''running'', ''sleeping'')
+      for update of r', 'r_' || p_queue_name, 't_' || p_queue_name
+  ) into v_run, v_state using p_task_id;
+
+  select m.seq, m.payload = p_payload into v_seq, v_same
+    from absurd.inbox_messages m
+   where m.queue_name = p_queue_name and m.task_id = p_task_id
+     and m.message_id = p_message_id;
+  if found then
+    if not v_same then
+      raise exception 'Message ID reused with a different payload';
+    end if;
+    return query select v_seq, false;
+    return;
+  end if;
+  if v_run is null then
+    execute format('select state from absurd.%I where task_id = $1', 't_' || p_queue_name)
+      into v_state using p_task_id;
+    if v_state in ('pending','running','sleeping') then
+      raise exception sqlstate '40001' using message = 'Target run changed. Retry the transaction';
+    end if;
+    raise exception 'Cannot send to a missing or terminal task';
+  end if;
+
+  select waiting_run_id into v_waiter from absurd.task_inboxes
+   where queue_name = p_queue_name and task_id = p_task_id;
+  insert into absurd.task_inboxes as i (queue_name, task_id, sent)
+    values (p_queue_name, p_task_id, 1)
+    on conflict (queue_name, task_id) do update
+      set sent = i.sent + 1, waiting_run_id = null
+    returning sent into v_seq;
+  insert into absurd.inbox_messages (queue_name, task_id, seq, message_id, payload)
+    values (p_queue_name, p_task_id, v_seq, p_message_id, p_payload);
+
+  if v_waiter = v_run and v_state = 'sleeping' then
+    execute format(
+      'update absurd.%I set state = ''pending'', available_at = $2 where run_id = $1',
+      'r_' || p_queue_name
+    ) using v_run, absurd.current_time();
+    execute format(
+      'update absurd.%I set state = ''pending'' where task_id = $1',
+      't_' || p_queue_name
+    ) using p_task_id;
+  end if;
+  return query select v_seq, true;
+end;
+$$;
+
+-- Bind the next envelope to a deterministic step. The cursor and binding
+-- commit together. Replaying a bound step never advances the cursor again.
+create or replace function absurd.receive_message (
+  p_queue_name text, p_task_id uuid, p_run_id uuid, p_claim_token uuid, p_step_name text
+)
+  returns table (should_suspend boolean, message jsonb)
+  language plpgsql
+as $$
+declare
+  v_running boolean;
+  v_token uuid;
+  v_seq bigint;
+  v_message jsonb;
+begin
+  perform absurd.validate_queue_name(p_queue_name);
+  if p_step_name is null or p_step_name !~ '[^[:space:]]' or octet_length(p_step_name) > 512 then
+    raise exception 'Receive step must be nonblank and at most 512 bytes';
+  end if;
+  execute format(
+    'select true, claim_token from absurd.%I
+      where run_id = $1 and task_id = $2 and state = ''running'' for update',
+    'r_' || p_queue_name
+  ) into v_running, v_token using p_run_id, p_task_id;
+  if v_running is not true then
+    raise exception sqlstate 'AB004' using message = 'Inbox run is no longer active';
+  end if;
+  perform absurd._check_claim(v_token, p_claim_token);
+
+  select jsonb_build_object('id', message_id, 'sequence', seq, 'payload', payload)
+    into v_message from absurd.inbox_messages
+   where queue_name = p_queue_name and task_id = p_task_id and consumed_by = p_step_name;
+  if found then
+    return query select false, v_message;
+    return;
+  end if;
+
+  update absurd.task_inboxes set consumed = consumed + 1
+   where queue_name = p_queue_name and task_id = p_task_id and consumed < sent
+   returning consumed into v_seq;
+  if found then
+    update absurd.inbox_messages set consumed_by = p_step_name
+     where queue_name = p_queue_name and task_id = p_task_id and seq = v_seq
+       and consumed_by is null
+     returning jsonb_build_object('id', message_id, 'sequence', seq, 'payload', payload)
+      into strict v_message;
+    return query select false, v_message;
+    return;
+  end if;
+
+  insert into absurd.task_inboxes (queue_name, task_id, waiting_run_id)
+    values (p_queue_name, p_task_id, p_run_id)
+    on conflict (queue_name, task_id) do update set waiting_run_id = p_run_id;
+  execute format(
+    'update absurd.%I set state = ''sleeping'', available_at = ''infinity'',
+            claimed_by = null, claim_token = null, claim_expires_at = null,
+            wake_event = null, event_payload = null where run_id = $1',
+    'r_' || p_queue_name
+  ) using p_run_id;
+  execute format(
+    'update absurd.%I set state = ''sleeping'' where task_id = $1',
+    't_' || p_queue_name
+  ) using p_task_id;
+  return query select true, null::jsonb;
+end;
+$$;
+
 -- A single fenced preload lets SDKs replay completed futures with no SQL
 -- per spawn or await. Keep link names separate from ordinary checkpoint keys.
 create or replace function absurd.get_task_execution_state (
@@ -3194,5 +3368,10 @@ as $$
                                         'outcome', l.outcome), 'child_link'
     from absurd.task_children l
    where l.queue_name = $1 and l.parent_task_id = $2
-     and l.outcome is not null;
+     and l.outcome is not null
+  union all
+  select m.consumed_by, jsonb_build_object('id', m.message_id, 'sequence', m.seq,
+                                          'payload', m.payload), 'inbox_message'
+    from absurd.inbox_messages m
+   where m.queue_name = $1 and m.task_id = $2 and m.consumed_by is not null;
 $$;

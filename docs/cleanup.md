@@ -61,6 +61,11 @@ each child until parent cleanup or queue deletion. Child task cleanup does
 not remove the snapshot. Include the extra copy of each result in storage
 estimates for long-lived parents.
 
+Task cleanup also deletes the task's `absurd.task_inboxes` row and cascades
+to `absurd.inbox_messages`, including unread messages. This ends the producer
+deduplication window. The task cleanup limit counts tasks, so a large inbox
+can increase work per cleanup batch.
+
 ## Partitioned Queue Lifecycle
 
 For partitioned queues, cleanup is only one piece of retention.
