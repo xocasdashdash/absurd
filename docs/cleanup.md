@@ -56,6 +56,11 @@ wait protects its event row. A cancelled task with an indefinite wait may
 therefore need task cleanup before event cleanup can reclaim its placeholder.
 Cleanup skips locked events and a later pass can revisit them.
 
+The `absurd.task_children` table retains the first terminal snapshot for
+each child until parent cleanup or queue deletion. Child task cleanup does
+not remove the snapshot. Include the extra copy of each result in storage
+estimates for long-lived parents.
+
 ## Partitioned Queue Lifecycle
 
 For partitioned queues, cleanup is only one piece of retention.

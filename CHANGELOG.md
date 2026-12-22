@@ -4,6 +4,8 @@ This contains the changes between releases.
 
 # Unreleased
 
+* Added same-queue transactional child spawns and joins for SQL and Go. Upgrade the SQL functions before starting new Go workers. Existing unrelated tasks need no backfill.
+
 * Made event wait resolution durable per `(task, step)`: payload (including JSON `null`) and timeout are distinct recorded outcomes, replay/retry reuses the original deadline, and emit-versus-timeout races use first-recorded-resolution-wins semantics. Added `await_event_with_resolution` for SDKs while retaining the two-column `await_event` compatibility wrappers. Existing queues are upgraded by the idempotent `0.5.1-main` migration; historical timeouts that older versions did not record cannot be reconstructed.
 * Aligned SDK event timeout behavior: unset/zero waits indefinitely, negative times out immediately, positive event timeouts round up to whole seconds, and non-finite numbers are rejected. Zero still polls a task result once in TypeScript and Python. Public event methods still return a payload or throw/return `TimeoutError`.
 * Apply the SQL migration before starting these SDKs. Workers use a new claim-checked four-argument checkpoint preload to replay resolved events locally. The three-argument function remains available to older readers. Fresh installations and queues with durable event columns need no event data backfill.

@@ -537,6 +537,39 @@ if err != nil {
 log.Println(shipment.TrackingNumber)
 ```
 
+### `absurd.SpawnChild` and `absurd.AwaitChild`
+
+Inside a task, give each logical child a stable step name. Register the child
+on the same queue as its parent. A retry or replay of the same step returns
+the original child ID, even after the child has been cleaned up.
+
+```go
+child, err := absurd.SpawnChild(ctx, "generate-report", "report", params)
+if err != nil {
+    return nil, err
+}
+outcome, err := absurd.AwaitChild(ctx, child.TaskID)
+if err != nil {
+    return nil, err // propagate suspension to the worker
+}
+if outcome.State != absurd.TaskCompleted {
+    return nil, fmt.Errorf("report %s: %s", outcome.State, outcome.Failure)
+}
+return outcome.Result, nil
+```
+
+Await releases the worker slot. A child can finish before the parent waits.
+A single worker can run both tasks if admission rules allow the child to run.
+For parallelism, spawn all children with distinct steps before awaiting them.
+Do not pass an idempotency key. A repeated step identifies the original spawn
+even if parameters change.
+
+Completion, exhausted retries and cancellation publish a snapshot and wake
+the registered parent in the terminal transaction. A manual retry cannot
+rewrite that snapshot. Cancelling a parent leaves children independent.
+Only the parent can join its children. The parent owns snapshot retention.
+Apply the schema migration before deploying the new Go SDK.
+
 ### `task.AwaitTaskResult(ctx, queueName, taskID, options...)`
 
 Durably wait for another task's terminal result from inside a task handler.

@@ -1263,7 +1263,11 @@ begin
                  when ''cancelled'' then t.cancelled_at
                end < $1
          order by t.task_id
-         limit $2
+         limit $2 for update of t skip locked
+     ),
+     del_children as (
+        delete from absurd.task_children
+         where queue_name = $4 and parent_task_id in (select task_id from to_delete)
      ),
      del_waits as (
         delete from absurd.%3$I where task_id in (select task_id from to_delete)
@@ -1287,7 +1291,7 @@ begin
     v_delete_idempotency
   )
   into v_deleted_count
-  using v_cutoff, p_limit, v_task_id_bound;
+  using v_cutoff, p_limit, v_task_id_bound, p_queue_name;
 
   return v_deleted_count;
 end;
@@ -2114,7 +2118,7 @@ begin
       where task_id = $1',
     't_' || p_queue_name
   ) using v_task_id, p_state, p_run_id;
-
+  perform absurd._publish_child(p_queue_name, v_task_id);
 end;
 $$;
 create or replace function absurd.complete_run (
@@ -2333,7 +2337,9 @@ begin
       where task_id = $1',
     't_' || p_queue_name
   ) using v_task_id, v_task_state_after, v_recorded_attempt, v_last_attempt_run, v_cancelled_at;
-
+  if v_task_state_after in ('failed', 'cancelled') then
+    perform absurd._publish_child(p_queue_name, v_task_id);
+  end if;
 end;
 $$;
 create or replace function absurd.fail_run (
@@ -2955,7 +2961,7 @@ begin
         and state not in (''completed'', ''failed'', ''cancelled'')',
     'r_' || p_queue_name
   ) using p_task_id;
-
+  perform absurd._publish_child(p_queue_name, p_task_id);
 end;
 $$;
 
@@ -3005,4 +3011,188 @@ begin
 
   return v_deleted_count;
 end;
+$$;
+
+-- A link belongs to the parent and outlives child task/event retention.
+-- No foreign key to either task table: they are per queue and may be
+-- partitioned. Queue deletion and parent cleanup own the link lifetime.
+create table if not exists absurd.task_children (
+  queue_name text not null references absurd.queues(queue_name) on delete cascade,
+  parent_task_id uuid not null,
+  step_name text not null,
+  child_task_id uuid not null,
+  initial_run_id uuid not null,
+  waiting_run_id uuid,
+  outcome jsonb,
+  primary key (queue_name, parent_task_id, step_name),
+  unique (queue_name, child_task_id),
+  check (parent_task_id <> child_task_id),
+  check (outcome is null or waiting_run_id is null)
+);
+
+-- Serialize first spawns for one parent run. No link lock is needed on
+-- replay: child identity never changes. Never attach a caller-selected task.
+create or replace function absurd.spawn_child (
+  p_queue_name text, p_parent_id uuid, p_run_id uuid, p_claim_token uuid,
+  p_step_name text, p_task_name text, p_params jsonb, p_options jsonb default '{}'
+)
+  returns table (task_id uuid, run_id uuid, attempt integer, created boolean)
+  language plpgsql
+as $$
+declare
+  v_token uuid;
+  v_child record;
+  v_running boolean;
+begin
+  if nullif(trim(p_step_name), '') is null then
+    raise exception 'child step name must be provided';
+  end if;
+  if p_options ? 'idempotency_key' then
+    raise exception 'child identity is scoped to the parent and step';
+  end if;
+  execute format(
+    'select true, claim_token from absurd.%I
+      where run_id = $1 and task_id = $2 and state = ''running'' for update',
+    'r_' || p_queue_name
+  ) into v_running, v_token using p_run_id, p_parent_id;
+  if v_running is not true then
+    raise exception sqlstate 'AB004' using message = 'Parent run is no longer active';
+  end if;
+  perform absurd._check_claim(v_token, p_claim_token);
+
+  return query
+    select l.child_task_id, l.initial_run_id, 1, false
+      from absurd.task_children l
+     where l.queue_name = p_queue_name and l.parent_task_id = p_parent_id
+       and l.step_name = p_step_name;
+  if found then
+    return;
+  end if;
+
+  select * into strict v_child
+    from absurd.spawn_task(p_queue_name, p_task_name, p_params, p_options);
+  insert into absurd.task_children
+    (queue_name, parent_task_id, step_name, child_task_id, initial_run_id)
+  values (p_queue_name, p_parent_id, p_step_name, v_child.task_id, v_child.run_id);
+  return query select v_child.task_id, v_child.run_id, v_child.attempt, true;
+end;
+$$;
+
+-- Wait and publication both lock the link before the waiting run and task.
+-- No event name, poller, timeout sweep or worker slot participates.
+create or replace function absurd.await_child (
+  p_queue_name text, p_parent_id uuid, p_run_id uuid, p_claim_token uuid,
+  p_child_id uuid
+)
+  returns table (should_suspend boolean, outcome jsonb)
+  language plpgsql
+as $$
+declare
+  v_token uuid;
+  v_outcome jsonb;
+  v_running boolean;
+begin
+  select l.outcome into v_outcome
+    from absurd.task_children l
+   where l.queue_name = p_queue_name and l.parent_task_id = p_parent_id
+     and l.child_task_id = p_child_id for update;
+  if not found then
+    raise exception 'Task % is not a child of %', p_child_id, p_parent_id;
+  end if;
+
+  execute format(
+    'select true, claim_token from absurd.%I
+      where run_id = $1 and task_id = $2 and state = ''running'' for update',
+    'r_' || p_queue_name
+  ) into v_running, v_token using p_run_id, p_parent_id;
+  if v_running is not true then
+    raise exception sqlstate 'AB004' using message = 'Parent run is no longer active';
+  end if;
+  perform absurd._check_claim(v_token, p_claim_token);
+  if v_outcome is not null then
+    return query select false, v_outcome;
+    return;
+  end if;
+
+  update absurd.task_children set waiting_run_id = p_run_id
+   where queue_name = p_queue_name and child_task_id = p_child_id;
+  execute format(
+    'update absurd.%I set state = ''sleeping'', available_at = ''infinity'',
+            claimed_by = null, claim_token = null, claim_expires_at = null,
+            wake_event = null, event_payload = null where run_id = $1',
+    'r_' || p_queue_name
+  ) using p_run_id;
+  execute format(
+    'update absurd.%I set state = ''sleeping'' where task_id = $1',
+    't_' || p_queue_name
+  ) using p_parent_id;
+  return query select true, null::jsonb;
+end;
+$$;
+
+-- Only the first terminal transition publishes. Derive the snapshot from
+-- the newly written task/run rows, never from a caller-supplied payload.
+create or replace function absurd._publish_child (p_queue_name text, p_child_id uuid)
+  returns void
+  language plpgsql
+as $$
+declare
+  v_parent uuid;
+  v_waiter uuid;
+  v_result record;
+  v_woke integer;
+begin
+  select parent_task_id, waiting_run_id into v_parent, v_waiter
+    from absurd.task_children
+   where queue_name = p_queue_name and child_task_id = p_child_id
+     and outcome is null for update;
+  if not found then
+    return;
+  end if;
+  select * into strict v_result from absurd.get_task_result(p_queue_name, p_child_id);
+  if v_result.state not in ('completed', 'failed', 'cancelled') then
+    raise exception 'Child task % has no terminal outcome', p_child_id;
+  end if;
+  update absurd.task_children
+     set outcome = jsonb_build_object('state', v_result.state,
+                                      'result', v_result.result,
+                                      'failure', v_result.failure_reason),
+         waiting_run_id = null
+   where queue_name = p_queue_name and child_task_id = p_child_id;
+  if v_waiter is null then
+    return;
+  end if;
+  execute format(
+    'update absurd.%I set state = ''pending'', available_at = $3
+      where run_id = $1 and task_id = $2 and state = ''sleeping''',
+    'r_' || p_queue_name
+  ) using v_waiter, v_parent, absurd.current_time();
+  get diagnostics v_woke = row_count;
+  if v_woke = 1 then
+    execute format(
+      'update absurd.%I set state = ''pending''
+        where task_id = $1 and state = ''sleeping'' and last_attempt_run = $2',
+      't_' || p_queue_name
+    ) using v_parent, v_waiter;
+  end if;
+end;
+$$;
+
+-- A single fenced preload lets SDKs replay completed futures with no SQL
+-- per spawn or await. Keep link names separate from ordinary checkpoint keys.
+create or replace function absurd.get_task_execution_state (
+  p_queue_name text, p_task_id uuid, p_run_id uuid, p_claim_token uuid
+)
+  returns table (checkpoint_name text, state jsonb, status text)
+  language sql
+as $$
+  select c.checkpoint_name, c.state, c.status
+    from absurd.get_task_checkpoint_states($1, $2, $3, $4) c
+  union all
+  select l.step_name, jsonb_build_object('task_id', l.child_task_id,
+                                        'run_id', l.initial_run_id,
+                                        'outcome', l.outcome), 'child_link'
+    from absurd.task_children l
+   where l.queue_name = $1 and l.parent_task_id = $2
+     and l.outcome is not null;
 $$;

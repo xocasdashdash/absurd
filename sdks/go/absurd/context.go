@@ -35,6 +35,8 @@ type TaskContext struct {
 	checkpointCache map[string]json.RawMessage
 	// Immutable for this execution. A nil entry represents a recorded timeout.
 	eventCache      map[string]json.RawMessage
+	children        map[string]SpawnResult
+	outcomes        map[string]json.RawMessage
 	stepNameCounter map[string]int
 }
 
@@ -62,12 +64,14 @@ func newTaskContext(parent context.Context, client *Client, queueName string, ta
 		headersCache:    headersCache,
 		checkpointCache: make(map[string]json.RawMessage),
 		eventCache:      make(map[string]json.RawMessage),
+		children:        make(map[string]SpawnResult),
+		outcomes:        make(map[string]json.RawMessage),
 		stepNameCounter: make(map[string]int),
 	}
 	taskCtx.Context = context.WithValue(parent, taskContextKey{}, taskCtx)
 
 	rows, err := client.db.QueryContext(taskCtx, `SELECT checkpoint_name, state, status
-       FROM absurd.get_task_checkpoint_states($1, $2, $3, nullif($4, '')::uuid)`,
+       FROM absurd.get_task_execution_state($1, $2, $3, nullif($4, '')::uuid)`,
 		queueName, task.TaskID, task.claim.runID, task.claim.token)
 	if err != nil {
 		return nil, err
@@ -81,6 +85,17 @@ func newTaskContext(parent context.Context, client *Client, queueName string, ta
 			return nil, err
 		}
 		switch status {
+		case "child_link":
+			var link struct {
+				TaskID  string          `json:"task_id"`
+				RunID   string          `json:"run_id"`
+				Outcome json.RawMessage `json:"outcome"`
+			}
+			if err := json.Unmarshal(state, &link); err != nil {
+				return nil, fmt.Errorf("decode child link: %w", err)
+			}
+			taskCtx.children[checkpointName] = SpawnResult{TaskID: link.TaskID, RunID: link.RunID, Attempt: 1}
+			taskCtx.outcomes[link.TaskID] = link.Outcome
 		case "event_timeout":
 			taskCtx.eventCache[checkpointName] = nil
 		case "event_payload":
