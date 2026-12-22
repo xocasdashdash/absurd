@@ -159,8 +159,8 @@ if snapshot is not None:
 ### `await_task_result(task_id, timeout=None, queue_name=None)`
 
 Polls with bounded exponential backoff (50ms up to 1s) until the task reaches
-a terminal state (`completed`, `failed`, `cancelled`). `None` or zero waits
-indefinitely, a negative timeout raises `TimeoutError` immediately, and a
+a terminal state (`completed`, `failed`, `cancelled`). `None` waits
+indefinitely. Zero or negative timeouts check once before timing out, and a
 positive timeout bounds the wait. `NaN` and infinities raise `ValueError`.
 
 ```python

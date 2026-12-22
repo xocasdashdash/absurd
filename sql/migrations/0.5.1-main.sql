@@ -1336,59 +1336,51 @@ declare
 begin
   for v_queue in select queue_name from absurd.queues order by queue_name
   loop
-    execute format(
-      'alter table absurd.%I add column if not exists event_name text,
-       add column if not exists timeout_at timestamptz',
-      'c_' || v_queue
-    );
-    execute format(
-      'alter table absurd.%I add column if not exists emitted boolean not null default false',
-      'e_' || v_queue
-    );
-    execute format(
-      'update absurd.%I set emitted = (payload is not null)',
-      'e_' || v_queue
-    );
-    execute format(
-      'with latest_waits as (
+    -- Only legacy queues need a data migration. The ALTER and the backfill
+    -- are in this same atomic block, so column presence marks completion.
+    if not exists (
+      select 1 from pg_attribute
+       where attrelid = format('absurd.%I', 'e_' || v_queue)::regclass
+         and attname = 'emitted' and not attisdropped
+    ) then
+      execute format(
+        'alter table absurd.%I add column emitted boolean not null default false',
+        'e_' || v_queue
+      );
+      -- An emitted JSON null is a non-NULL jsonb datum.
+      execute format(
+        'update absurd.%I set emitted = true where payload is not null',
+        'e_' || v_queue
+      );
+    end if;
+    if (select count(*) from pg_attribute
+         where attrelid = format('absurd.%I', 'c_' || v_queue)::regclass
+           and attname in ('event_name', 'timeout_at') and not attisdropped) < 2 then
+      execute format(
+        'alter table absurd.%I add column if not exists event_name text,
+         add column if not exists timeout_at timestamptz',
+        'c_' || v_queue
+      );
+      execute format(
+        'insert into absurd.%I as c (
+           task_id, checkpoint_name, state, status, owner_run_id, updated_at,
+           event_name, timeout_at
+         )
          select distinct on (task_id, step_name)
-                task_id, step_name, run_id, event_name, timeout_at
-           from absurd.%I w
+                task_id, step_name, null, ''event_pending'', run_id,
+                absurd.current_time(), event_name, timeout_at
+           from absurd.%I
           order by task_id, step_name, created_at desc, run_id desc
-       )
-       insert into absurd.%I (
-         task_id, checkpoint_name, state, status, owner_run_id, updated_at,
-         event_name, timeout_at
-       )
-       select w.task_id, w.step_name, null, ''event_pending'', w.run_id,
-              absurd.current_time(), w.event_name, w.timeout_at
-         from latest_waits w
-       on conflict (task_id, checkpoint_name) do nothing',
-      'w_' || v_queue,
-      'c_' || v_queue
-    );
-    execute format(
-      'with latest_waits as (
-         select distinct on (task_id, step_name)
-                task_id, step_name, run_id, event_name, timeout_at
-           from absurd.%I w
-          order by task_id, step_name, created_at desc, run_id desc
-       )
-       update absurd.%I c
-          set status = ''event_pending'',
-              state = null,
-              event_name = w.event_name,
-              timeout_at = w.timeout_at,
-              owner_run_id = w.run_id,
-              updated_at = absurd.current_time()
-         from latest_waits w
-        where c.task_id = w.task_id
-          and c.checkpoint_name = w.step_name
-          and c.state is null
-          and c.status in (''committed'', ''pending'')',
-      'w_' || v_queue,
-      'c_' || v_queue
-    );
+         on conflict (task_id, checkpoint_name) do update
+            set status = excluded.status,
+                event_name = excluded.event_name,
+                timeout_at = excluded.timeout_at,
+                owner_run_id = excluded.owner_run_id,
+                updated_at = excluded.updated_at
+          where c.state is null and c.status in (''committed'', ''pending'')',
+        'c_' || v_queue, 'w_' || v_queue
+      );
+    end if;
     execute format(
       'create index if not exists %I on absurd.%I (event_name)
        where status = ''event_pending''',
@@ -1402,6 +1394,69 @@ begin
       'c_' || v_queue
     );
   end loop;
+end;
+$$;
+
+-- SDK preload. Keep immutable event outcomes separate from ordinary steps.
+-- Three-argument callers retain the original result set.
+create or replace function absurd.get_task_checkpoint_states (
+  p_queue_name text,
+  p_task_id uuid,
+  p_run_id uuid,
+  p_claim_token uuid
+)
+  returns table (
+    checkpoint_name text,
+    state jsonb,
+    status text,
+    owner_run_id uuid,
+    updated_at timestamptz
+  )
+  language plpgsql
+as $$
+declare
+  v_run_task_id uuid;
+  v_run_attempt integer;
+  v_token uuid;
+  v_state text;
+begin
+  execute format(
+    'select task_id, attempt, claim_token, state
+       from absurd.%I
+      where run_id = $1',
+    'r_' || p_queue_name
+  )
+  into v_run_task_id, v_run_attempt, v_token, v_state
+  using p_run_id;
+
+  if v_run_task_id is null then
+    raise exception 'Run "%" not found in queue "%"', p_run_id, p_queue_name;
+  end if;
+
+  if v_run_task_id <> p_task_id then
+    raise exception 'Run "%" does not belong to task "%" in queue "%"', p_run_id, p_task_id, p_queue_name;
+  end if;
+
+  perform absurd._check_claim(v_token, p_claim_token);
+  if v_state <> 'running' then
+    raise exception sqlstate 'AB004' using message = 'The worker claim has been lost';
+  end if;
+
+  return query execute format(
+    'select c.checkpoint_name,
+            c.state,
+            c.status,
+            c.owner_run_id,
+            c.updated_at
+       from absurd.%1$I c
+       left join absurd.%2$I owner_run on owner_run.run_id = c.owner_run_id
+      where c.task_id = $1
+        and c.status in (''committed'', ''event_payload'', ''event_timeout'')
+        and (owner_run.attempt is null or owner_run.attempt <= $2)
+      order by c.updated_at asc',
+    'c_' || p_queue_name,
+    'r_' || p_queue_name
+  ) using p_task_id, v_run_attempt;
 end;
 $$;
 
@@ -1484,7 +1539,7 @@ begin
       execute format(
         'update absurd.%I
             set state = ''pending'',
-                available_at = $2,
+                available_at = case when $3 = ''timeout'' then least(available_at, $2) else $2 end,
                 wake_event = case when $3 = ''timeout'' then $4 else null end,
                 event_payload = case when $3 = ''payload'' then $5 else null end,
                 claimed_by = null,
@@ -1525,6 +1580,8 @@ create or replace function absurd._resolve_expired_event_waits (
 as $$
 declare
   v_candidate record;
+  v_pending integer;
+  v_remaining integer := greatest(coalesce(p_limit, 1), 1);
   v_emitted boolean;
   v_payload jsonb;
 begin
@@ -1535,51 +1592,78 @@ begin
         where status = ''event_pending''
           and timeout_at is not null
           and timeout_at <= $1
-        order by timeout_at, task_id, checkpoint_name
+        order by timeout_at
         limit $2',
       'c_' || p_queue_name
     )
-    using p_now, greatest(coalesce(p_limit, 1), 1)
+    using p_now, v_remaining::bigint + 16
   loop
-    execute format(
-      'select emitted, payload
-         from absurd.%I
-        where event_name = $1
-        for share',
-      'e_' || p_queue_name
-    )
-    into v_emitted, v_payload
-    using v_candidate.event_name;
+    -- Do not queue every worker behind one busy event. A failed NOWAIT
+    -- rolls back this candidate's locks before trying a bounded lookahead.
+    begin
+      execute format(
+        'select emitted, payload
+           from absurd.%I
+          where event_name = $1
+          for share nowait',
+        'e_' || p_queue_name
+      )
+      into v_emitted, v_payload
+      using v_candidate.event_name;
 
-    -- A missing row can only be an unemitted placeholder removed by an older
-    -- cleanup version or manual SQL. Resolve the due wait instead of letting
-    -- that candidate starve every later bounded sweep.
-    if v_emitted is null then
-      v_emitted := false;
-      v_payload := null;
-    end if;
+      -- A missing row can only be an unemitted placeholder removed by an older
+      -- cleanup version or manual SQL. Resolve the due wait instead of letting
+      -- that candidate starve every later bounded sweep.
+      if v_emitted is null then
+        v_emitted := false;
+        v_payload := null;
+      end if;
 
-    if v_emitted then
-      perform absurd._resolve_event_wait(
-        p_queue_name,
-        v_candidate.task_id,
-        v_candidate.step_name,
-        v_candidate.event_name,
-        'payload',
-        v_payload,
-        p_now
-      );
-    else
-      perform absurd._resolve_event_wait(
-        p_queue_name,
-        v_candidate.task_id,
-        v_candidate.step_name,
-        v_candidate.event_name,
-        'timeout',
-        null,
-        p_now
-      );
-    end if;
+      -- Acquire every remaining potentially blocking row lock before invoking
+      -- the shared resolver. NOWAIT also avoids cycles with terminal cleanup.
+      execute format(
+        'select 1 from absurd.%I
+          where task_id = $1 and checkpoint_name = $2 and status = ''event_pending''
+          for update nowait', 'c_' || p_queue_name
+      ) into v_pending using v_candidate.task_id, v_candidate.step_name;
+      if v_pending is null then
+        continue;
+      end if;
+      execute format(
+        'select 1 from absurd.%I w
+          join absurd.%I r on r.run_id = w.run_id
+          join absurd.%I t on t.task_id = w.task_id
+         where w.task_id = $1 and w.step_name = $2
+         for update of w, r, t nowait',
+        'w_' || p_queue_name, 'r_' || p_queue_name, 't_' || p_queue_name
+      ) using v_candidate.task_id, v_candidate.step_name;
+
+      if v_emitted then
+        perform absurd._resolve_event_wait(
+          p_queue_name,
+          v_candidate.task_id,
+          v_candidate.step_name,
+          v_candidate.event_name,
+          'payload',
+          v_payload,
+          p_now
+        );
+      else
+        perform absurd._resolve_event_wait(
+          p_queue_name,
+          v_candidate.task_id,
+          v_candidate.step_name,
+          v_candidate.event_name,
+          'timeout',
+          null,
+          p_now
+        );
+      end if;
+      v_remaining := v_remaining - 1;
+    exception when lock_not_available then
+      continue;
+    end;
+    exit when v_remaining = 0;
   end loop;
 end;
 $$;
@@ -1916,6 +2000,8 @@ begin
           join absurd.%2$I t on t.task_id = r.task_id
          where r.state in (''pending'', ''sleeping'')
            and t.state in (''pending'', ''sleeping'', ''running'')
+           -- Event sleepers are runnable only once their outcome is durable.
+           and (r.state <> ''sleeping'' or r.wake_event is null)
            and r.available_at <= $1
          order by r.available_at, r.run_id
          limit $2
@@ -2281,6 +2367,7 @@ declare
   v_existing_attempt integer;
   v_existing_owner uuid;
   v_existing_status text;
+  v_inserted integer;
   v_task_state text;
   v_run_state text;
 begin
@@ -2288,29 +2375,31 @@ begin
     raise exception 'step_name must be provided';
   end if;
 
-  -- Establish the checkpoint-row lock before the run lock. Event resolution
-  -- uses checkpoint -> wait -> run ordering, so taking run -> checkpoint here
-  -- could deadlock with emit or timeout resolution.
+  -- Insert the final row once. A failed fence below aborts this statement,
+  -- including this insert. Only collisions require a second checkpoint read.
   execute format(
     'insert into absurd.%I (
        task_id, checkpoint_name, state, status, owner_run_id, updated_at
-     ) values ($1, $2, null, ''pending'', $3, $4)
+     ) values ($1, $2, $3, ''committed'', $4, $5)
      on conflict (task_id, checkpoint_name) do nothing',
     'c_' || p_queue_name
-  ) using p_task_id, p_step_name, p_owner_run, v_now;
+  ) using p_task_id, p_step_name, p_state, p_owner_run, v_now;
+  get diagnostics v_inserted = row_count;
 
-  execute format(
-    'select status
-       from absurd.%I
-      where task_id = $1 and checkpoint_name = $2
-      for update',
-    'c_' || p_queue_name
-  )
-  into v_existing_status
-  using p_task_id, p_step_name;
+  if v_inserted = 0 then
+    execute format(
+      'select status
+         from absurd.%I
+        where task_id = $1 and checkpoint_name = $2
+        for update',
+      'c_' || p_queue_name
+    )
+    into v_existing_status
+    using p_task_id, p_step_name;
 
-  if v_existing_status in ('event_pending', 'event_payload', 'event_timeout') then
-    raise exception 'Checkpoint "%" is reserved for an event wait', p_step_name;
+    if v_existing_status in ('event_pending', 'event_payload', 'event_timeout') then
+      raise exception 'Checkpoint "%" is reserved for an event wait', p_step_name;
+    end if;
   end if;
 
   -- A sweep may fail this run while the checkpoint is waiting. Lock and
@@ -2352,6 +2441,10 @@ begin
       'r_' || p_queue_name
     )
     using p_owner_run, v_now, p_extend_claim_by;
+  end if;
+
+  if v_inserted = 1 then
+    return;
   end if;
 
   execute format(
@@ -2441,25 +2534,44 @@ begin
     v_proposed_timeout := v_now + (p_timeout::double precision * interval '1 second');
   end if;
 
-  -- Ensure the event row exists, then serialize with emit_event(). SQL NULL
-  -- in e_.payload is only an internal unemitted value; e_.emitted is the
-  -- authoritative emission marker.
+  -- SQL callers can also replay after event cleanup. Validate ownership in
+  -- the same snapshot as the immutable result, without taking write locks.
   execute format(
-    'insert into absurd.%I (event_name, payload, emitted_at, emitted)
-     values ($1, null, ''epoch''::timestamptz, false)
-     on conflict (event_name) do nothing',
-    'e_' || p_queue_name
-  ) using p_event_name;
+    'select c.status, c.state, r.claim_token
+       from absurd.%I c join absurd.%I r on r.task_id = c.task_id
+      where c.task_id = $1 and c.checkpoint_name = $2
+        and r.run_id = $3 and r.state = ''running''
+        and c.status in (''event_payload'', ''event_timeout'')',
+    'c_' || p_queue_name, 'r_' || p_queue_name
+  ) into v_status, v_state, v_claim_token using p_task_id, p_step_name, p_run_id;
+  if v_status is not null then
+    perform absurd._check_claim(v_claim_token, p_claim_token);
+    if v_status = 'event_payload' and v_state is null then
+      raise exception 'Recorded event payload for step "%" is SQL NULL', p_step_name;
+    end if;
+    return query select false, substr(v_status, 7), v_state;
+    return;
+  end if;
 
-  execute format(
-    'select payload, emitted
-       from absurd.%I
-      where event_name = $1
-      for share',
-    'e_' || p_queue_name
-  )
-  into v_event_payload, v_event_emitted
-  using p_event_name;
+  -- ON CONFLICT DO NOTHING does not lock the conflicting row. Cleanup can
+  -- delete it before FOR SHARE. Never publish a waiter without the lock.
+  loop
+    execute format(
+      'select payload, emitted from absurd.%I
+        where event_name = $1 for share',
+      'e_' || p_queue_name
+    ) into v_event_payload, v_event_emitted using p_event_name;
+    exit when v_event_emitted is not null;
+
+    execute format(
+      'insert into absurd.%I (event_name, payload, emitted_at, emitted)
+       values ($1, null, $2, false)
+       on conflict (event_name) do nothing
+       returning emitted',
+      'e_' || p_queue_name
+    ) into v_event_emitted using p_event_name, v_now;
+    exit when v_event_emitted is not null;
+  end loop;
 
   -- Create the logical wait record if this is its first registration. The
   -- original event name and deadline are reused on every replay and retry.
@@ -2543,7 +2655,8 @@ begin
       raise exception 'Recorded event payload for step "%" is SQL NULL', p_step_name;
     end if;
     execute format(
-      'update absurd.%I set wake_event = null, event_payload = null where run_id = $1',
+      'update absurd.%I set wake_event = null, event_payload = null
+          where run_id = $1 and (wake_event is not null or event_payload is not null)',
       'r_' || p_queue_name
     ) using p_run_id;
     return query select false, 'payload'::text, v_state;
@@ -2552,7 +2665,8 @@ begin
 
   if v_status = 'event_timeout' then
     execute format(
-      'update absurd.%I set wake_event = null, event_payload = null where run_id = $1',
+      'update absurd.%I set wake_event = null, event_payload = null
+          where run_id = $1 and (wake_event is not null or event_payload is not null)',
       'r_' || p_queue_name
     ) using p_run_id;
     return query select false, 'timeout'::text, null::jsonb;
@@ -2575,7 +2689,8 @@ begin
         'c_' || p_queue_name
       ) into v_state using p_task_id, p_step_name;
       execute format(
-        'update absurd.%I set wake_event = null, event_payload = null where run_id = $1',
+        'update absurd.%I set wake_event = null, event_payload = null
+          where run_id = $1 and (wake_event is not null or event_payload is not null)',
         'r_' || p_queue_name
       ) using p_run_id;
       return query select false, 'payload'::text, v_state;
@@ -2588,7 +2703,8 @@ begin
         'timeout', null, v_now
       );
       execute format(
-        'update absurd.%I set wake_event = null, event_payload = null where run_id = $1',
+        'update absurd.%I set wake_event = null, event_payload = null
+          where run_id = $1 and (wake_event is not null or event_payload is not null)',
         'r_' || p_queue_name
       ) using p_run_id;
       return query select false, 'timeout'::text, null::jsonb;
@@ -2631,7 +2747,8 @@ begin
   -- null is a real payload; SQL NULL is not and must never be returned as one.
   if v_state is not null then
     execute format(
-      'update absurd.%I set wake_event = null, event_payload = null where run_id = $1',
+      'update absurd.%I set wake_event = null, event_payload = null
+          where run_id = $1 and (wake_event is not null or event_payload is not null)',
       'r_' || p_queue_name
     ) using p_run_id;
     return query select false, 'payload'::text, v_state;
@@ -2709,9 +2826,7 @@ as $$
 declare
   v_now timestamptz := absurd.current_time();
   v_payload jsonb := coalesce(p_payload, 'null'::jsonb);
-  v_emitted_payload jsonb;
-  v_emitted boolean;
-  v_wait record;
+  v_applied integer;
 begin
   if p_event_name is null or length(trim(p_event_name)) = 0 then
     raise exception 'event_name must be provided';
@@ -2731,38 +2846,51 @@ begin
     'e_' || p_queue_name
   ) using p_event_name, v_payload, v_now;
 
-  execute format(
-    'select payload, emitted from absurd.%I where event_name = $1 for update',
-    'e_' || p_queue_name
-  )
-  into v_emitted_payload, v_emitted
-  using p_event_name;
-
-  if not v_emitted then
-    raise exception 'Event "%" could not be marked emitted', p_event_name;
+  get diagnostics v_applied = row_count;
+  if v_applied = 0 then
+    return;
   end if;
 
-  for v_wait in
-    execute format(
-      'select task_id, checkpoint_name as step_name
-         from absurd.%I
-        where event_name = $1
-          and status = ''event_pending''
-        order by task_id, checkpoint_name',
-      'c_' || p_queue_name
-    )
-    using p_event_name
-  loop
-    perform absurd._resolve_event_wait(
-      p_queue_name,
-      v_wait.task_id,
-      v_wait.step_name,
-      p_event_name,
-      'payload',
-      v_emitted_payload,
-      v_now
-    );
-  end loop;
+  -- Lock in checkpoint -> registration -> run -> task order. Each stage
+  -- consumes RETURNING rows from the preceding stage. Keep the event lock
+  -- until all recipients have a durable outcome, including retrying tasks
+  -- that currently have no sleeping run.
+  execute format(
+    'with recipients as materialized (
+       select task_id, checkpoint_name
+         from absurd.%1$I
+        where event_name = $1 and status = ''event_pending''
+        order by task_id, checkpoint_name
+        for update
+     ), resolved as (
+       update absurd.%1$I c
+          set status = ''event_payload'', state = $2, updated_at = $3
+         from recipients p
+        where c.task_id = p.task_id and c.checkpoint_name = p.checkpoint_name
+          and c.status = ''event_pending''
+        returning c.task_id, c.checkpoint_name
+     ), registrations as (
+       delete from absurd.%2$I w using resolved d
+        where w.task_id = d.task_id and w.step_name = d.checkpoint_name
+        returning w.run_id, w.task_id
+     ), sleepers as materialized (
+       select r.run_id from absurd.%3$I r
+         join registrations w on r.run_id = w.run_id and r.task_id = w.task_id
+        where r.state = ''sleeping''
+        order by r.run_id for update of r
+     ), woken as (
+       update absurd.%3$I r
+          set state = ''pending'', available_at = $3, wake_event = null,
+              event_payload = $2, claimed_by = null,
+              claim_expires_at = null, claim_token = null
+         from sleepers s where r.run_id = s.run_id
+        returning r.task_id
+     )
+     update absurd.%4$I t set state = ''pending''
+      where t.task_id in (select task_id from woken)',
+    'c_' || p_queue_name, 'w_' || p_queue_name,
+    'r_' || p_queue_name, 't_' || p_queue_name
+  ) using p_event_name, v_payload, v_now;
 end;
 $$;
 
@@ -2854,15 +2982,14 @@ begin
     'with to_delete as (
         select e.event_name
           from absurd.%1$I e
-         where e.emitted
-           and e.emitted_at < $1
+         where e.emitted_at < $1
            and not exists (
              select 1 from absurd.%2$I c
               where c.event_name = e.event_name
                 and c.status = ''event_pending''
            )
          order by e.emitted_at
-         limit $2
+         limit $2 for update of e skip locked
      ),
      del_events as (
         delete from absurd.%1$I e

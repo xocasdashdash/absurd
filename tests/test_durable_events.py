@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 import time
 
 import psycopg
@@ -98,6 +99,9 @@ def test_payload_is_durable_across_retry_and_event_cleanup(client):
     assert replayed["resolution"] == "payload"
     assert replayed["payload"] == payload
     assert replayed["payload_is_sql_null"] is False
+    assert client.conn.execute(
+        sql.SQL("select count(*) from absurd.{}").format(client.get_table("e", queue))
+    ).fetchone() == (0,)
 
 
 def test_pending_retry_reuses_original_deadline(client):
@@ -363,7 +367,6 @@ def test_emit_timeout_race_first_recorded_resolution_wins(db_dsn, winner):
         "select set_config('absurd.fake_now', %s, false)", (BASE.isoformat(),)
     )
     locker = None
-    threads = []
     try:
         setup.execute("select absurd.create_queue(%s)", (queue,))
         task_id, run_id = setup.execute(
@@ -394,30 +397,38 @@ def test_emit_timeout_race_first_recorded_resolution_wins(db_dsn, winner):
                     (queue, event, Jsonb(payload)),
                 )
 
-        def claim():
-            with connect(f"claim-{winner}") as conn:
-                return conn.execute(
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            if winner == "emit":
+                # Emitter holds the event and is waiting for our checkpoint.
+                pending = pool.submit(emit)
+                _wait_for_lock(db_dsn, f"emit-{winner}")
+                ready = setup.execute(
+                    "select task_id from absurd.spawn_task(%s, 'other', '{}', '{}')",
+                    (queue,),
+                ).fetchone()
+                assert setup.execute(
+                    "select task_id from absurd.claim_task(%s, 'racer', 60, 1)",
+                    (queue,),
+                ).fetchall() == [ready]
+                locker.execute("rollback")
+            else:
+                # A locked checkpoint alone must also be skipped. Let the
+                # lock owner resolve it and hold the transaction open.
+                assert (
+                    setup.execute(
+                        "select run_id from absurd.claim_task(%s, 'racer', 60, 1)",
+                        (queue,),
+                    ).fetchall()
+                    == []
+                )
+                assert locker.execute(
                     "select run_id from absurd.claim_task(%s, 'racer', 60, 1)",
                     (queue,),
-                ).fetchall()
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            if winner == "emit":
-                first = pool.submit(emit)
+                ).fetchall() == [(run_id,)]
+                pending = pool.submit(emit)
                 _wait_for_lock(db_dsn, f"emit-{winner}")
-                second = pool.submit(claim)
-                _wait_for_lock(db_dsn, f"claim-{winner}")
-            else:
-                first = pool.submit(claim)
-                _wait_for_lock(db_dsn, f"claim-{winner}")
-                second = pool.submit(emit)
-                _wait_for_lock(db_dsn, f"emit-{winner}")
-            threads = [first, second]
-            locker.rollback()
-            locker.close()
-            locker = None
-            for thread in threads:
-                thread.result(timeout=10)
+                locker.execute("commit")
+            pending.result(timeout=10)
 
         status, state = setup.execute(
             sql.SQL(
@@ -433,7 +444,155 @@ def test_emit_timeout_race_first_recorded_resolution_wins(db_dsn, winner):
             assert state is None
     finally:
         if locker is not None:
-            locker.rollback()
+            locker.execute("rollback")
             locker.close()
         setup.execute("select absurd.drop_queue(%s)", (queue,))
         setup.close()
+
+
+@pytest.mark.parametrize("mode", ["unpartitioned", "partitioned"])
+def test_placeholder_lifecycle_and_due_order(client, mode):
+    queue = "wait_gc"
+    client.create_queue(queue, mode)
+    first, _ = _start_wait(client, queue, event="first", timeout=1)
+    second, _ = _start_wait(client, queue, event="second", timeout=2)
+    cancelled, _ = _start_wait(client, queue, event="cancelled", timeout=None)
+    client.cancel_task(queue, cancelled.task_id)
+    client.set_fake_now(BASE + timedelta(seconds=5))
+    assert client.claim_tasks(queue, qty=1)[0]["task_id"] == first.task_id
+    assert _checkpoint(client, queue, second.task_id)[0] == "event_pending"
+    assert client.cleanup_events(queue, 0) == 1
+    assert client.claim_tasks(queue, qty=1)[0]["task_id"] == second.task_id
+    client.complete_run(queue, first.run_id, {})
+    client.complete_run(queue, second.run_id, {})
+    client.set_fake_now(BASE + timedelta(days=1))
+    assert client.cleanup_tasks(queue, 0) == 3
+    assert client.cleanup_events(queue, 0) == 2
+    assert client.conn.execute(
+        sql.SQL("select count(*) from absurd.{}").format(client.get_table("e", queue))
+    ).fetchone() == (0,)
+
+
+@pytest.mark.parametrize("mode", ["unpartitioned", "partitioned"])
+def test_broadcast_and_read_only_replay(client, mode):
+    queue = "durable_fanout"
+    client.create_queue(queue, mode)
+    client.set_fake_now(BASE)
+    for _ in range(32):
+        client.spawn_task(queue, "waiter")
+    for run in client.claim_tasks(queue, qty=32):
+        assert client.await_event_resolution(
+            queue, run["task_id"], run["run_id"], "wait", "broadcast"
+        )["should_suspend"]
+    client.emit_event(queue, "broadcast", None)
+    client.emit_event(queue, "broadcast", {"ignored": True})
+    runs = client.claim_tasks(queue, qty=32)
+    assert len(runs) == 32
+    for run in runs:
+        args = (queue, run["task_id"], run["run_id"])
+        assert client.conn.execute(
+            "select status, state is null from absurd.get_task_checkpoint_states(%s,%s,%s,null)",
+            args,
+        ).fetchall() == [("event_payload", False)]
+        lookup = sql.SQL("select ctid from absurd.{} where run_id = %s").format(
+            client.get_table("r", queue)
+        )
+        before = client.conn.execute(lookup, (run["run_id"],)).fetchone()
+        result = client.await_event_resolution(*args, "wait", "broadcast")
+        assert result["resolution"] == "payload"
+        assert result["payload"] is None and not result["payload_is_sql_null"]
+        assert client.conn.execute(lookup, (run["run_id"],)).fetchone() == before
+
+
+def test_cleanup_registration_emit_serialization(db_dsn):
+    queue = "durable_registration_cleanup"
+    with psycopg.connect(db_dsn, autocommit=True) as setup:
+        setup.execute("select absurd.create_queue(%s)", (queue,))
+        try:
+            task, run = setup.execute(
+                "select task_id, run_id from absurd.spawn_task(%s, 'wait', '{}', '{}')",
+                (queue,),
+            ).fetchone()
+            setup.execute("select * from absurd.claim_task(%s,'w',60,1)", (queue,))
+            setup.execute("select absurd.emit_event(%s, 'key', '1')", (queue,))
+
+            def register():
+                with psycopg.connect(db_dsn, application_name="gc-register") as conn:
+                    conn.execute("set statement_timeout = '10s'")
+                    return conn.execute(
+                        "select should_suspend from absurd.await_event(%s,%s,%s,'wait','key',null)",
+                        (queue, task, run),
+                    ).fetchone()
+
+            def emit():
+                with psycopg.connect(db_dsn, application_name="gc-emit") as conn:
+                    conn.execute("set statement_timeout = '10s'")
+                    conn.execute("select absurd.emit_event(%s, 'key', '2')", (queue,))
+
+            with (
+                ThreadPoolExecutor(max_workers=2) as pool,
+                psycopg.connect(db_dsn) as gate,
+            ):
+                gate.execute(
+                    "select 1 from absurd.r_durable_registration_cleanup for update"
+                )
+                with psycopg.connect(db_dsn) as cleanup:
+                    assert cleanup.execute(
+                        "select absurd.cleanup_events(%s,0)", (queue,)
+                    ).fetchone() == (1,)
+                    waiting = pool.submit(register)
+                    _wait_for_lock(db_dsn, "gc-register")
+                # The delete committed. Registration must recreate the event
+                # lock before reaching the run row held by gate.
+                deadline = time.monotonic() + 5
+                while not setup.execute(
+                    """select exists (select from pg_stat_activity
+                       where application_name = 'gc-register'
+                         and %s = any(pg_blocking_pids(pid)))""",
+                    (gate.info.backend_pid,),
+                ).fetchone()[0]:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                emitting = pool.submit(emit)
+                _wait_for_lock(db_dsn, "gc-emit")
+                gate.commit()
+                assert waiting.result(timeout=10) == (True,)
+                emitting.result(timeout=10)
+            assert setup.execute(
+                "select state from absurd.r_durable_registration_cleanup"
+            ).fetchone() == ("pending",)
+            assert setup.execute(
+                "select status,state from absurd.c_durable_registration_cleanup"
+            ).fetchone() == ("event_payload", 2)
+        finally:
+            setup.execute("select absurd.drop_queue(%s)", (queue,))
+
+
+def test_legacy_backfill_runs_once(client):
+    queue = "legacy_events"
+    client.create_queue(queue)
+    spawn, _ = _start_wait(client, queue, timeout=37)
+    conn = client.conn
+    client.emit_event(queue, "json_null", None)
+    # Reconstruct the legacy table layout with the original w_ registration.
+    conn.execute("delete from absurd.c_legacy_events")
+    conn.execute("alter table absurd.c_legacy_events drop event_name, drop timeout_at")
+    conn.execute("alter table absurd.e_legacy_events drop emitted")
+    migration = (
+        Path(__file__).parents[1] / "sql/migrations/0.5.1-main.sql"
+    ).read_text()
+    conn.execute(migration)
+    assert _checkpoint(client, queue, spawn.task_id)[3] == BASE + timedelta(seconds=37)
+    rows = "select event_name, emitted, ctid from absurd.e_legacy_events order by 1"
+    before = conn.execute(rows).fetchall()
+    assert [(k, sent) for k, sent, _ in before] == [
+        ("event", False),
+        ("json_null", True),
+    ]
+    conn.execute(migration)
+    assert conn.execute(rows).fetchall() == before
+    client.emit_event(queue, "event", {"ok": True})
+    assert _checkpoint(client, queue, spawn.task_id)[0:2] == (
+        "event_payload",
+        {"ok": True},
+    )

@@ -71,9 +71,11 @@ describe("Task result APIs", () => {
       ).rejects.toThrow("timeout must be a finite number");
     }
 
-    await expect(
-      absurd.awaitTaskResult(spawned.taskID, { timeout: -1 }),
-    ).rejects.toHaveProperty("name", "TimeoutError");
+    for (const timeout of [0, -1]) {
+      await expect(
+        absurd.awaitTaskResult(spawned.taskID, { timeout }),
+      ).rejects.toHaveProperty("name", "TimeoutError");
+    }
 
     await absurd.workBatch("worker", 60, 1);
     const zeroTimeoutSnapshot = await absurd.awaitTaskResult(spawned.taskID, {

@@ -3,6 +3,8 @@ package absurd
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -90,5 +92,26 @@ func TestSwallowTerminalTaskStateError(t *testing.T) {
 	original := fmt.Errorf("boom")
 	if err := swallowTerminalTaskStateError(original); err != original {
 		t.Fatalf("expected original error to be preserved, got %v", err)
+	}
+}
+
+// No database is installed on this context. Any per-outcome replay query fails.
+func TestAwaitEventUsesPreloadedOutcomes(t *testing.T) {
+	task := &TaskContext{
+		stepNameCounter: make(map[string]int),
+		eventCache: map[string]json.RawMessage{
+			"$awaitEvent:null":    json.RawMessage("null"),
+			"$awaitEvent:timeout": nil,
+		},
+	}
+	ctx := context.WithValue(context.Background(), taskContextKey{}, task)
+	value, err := AwaitEvent[any](ctx, "null")
+	if err != nil || value != nil {
+		t.Fatalf("JSON null: value=%v error=%v", value, err)
+	}
+	_, err = AwaitEvent[any](ctx, "timeout")
+	var timeout *TimeoutError
+	if !errors.As(err, &timeout) {
+		t.Fatalf("expected timeout, got %v", err)
 	}
 }

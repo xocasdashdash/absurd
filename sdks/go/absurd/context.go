@@ -33,6 +33,8 @@ type TaskContext struct {
 	mu              sync.Mutex
 	headersCache    map[string]any
 	checkpointCache map[string]json.RawMessage
+	// Immutable for this execution. A nil entry represents a recorded timeout.
+	eventCache      map[string]json.RawMessage
 	stepNameCounter map[string]int
 }
 
@@ -59,24 +61,36 @@ func newTaskContext(parent context.Context, client *Client, queueName string, ta
 		onLeaseExtended: onLeaseExtended,
 		headersCache:    headersCache,
 		checkpointCache: make(map[string]json.RawMessage),
+		eventCache:      make(map[string]json.RawMessage),
 		stepNameCounter: make(map[string]int),
 	}
 	taskCtx.Context = context.WithValue(parent, taskContextKey{}, taskCtx)
 
-	rows, err := client.db.QueryContext(taskCtx, `SELECT checkpoint_name, state
-       FROM absurd.get_task_checkpoint_states($1, $2, $3)`, queueName, task.TaskID, task.claim.runID)
+	rows, err := client.db.QueryContext(taskCtx, `SELECT checkpoint_name, state, status
+       FROM absurd.get_task_checkpoint_states($1, $2, $3, nullif($4, '')::uuid)`,
+		queueName, task.TaskID, task.claim.runID, task.claim.token)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
 	for rows.Next() {
-		var checkpointName string
+		var checkpointName, status string
 		var state []byte
-		if err := rows.Scan(&checkpointName, &state); err != nil {
+		if err := rows.Scan(&checkpointName, &state, &status); err != nil {
 			return nil, err
 		}
-		taskCtx.checkpointCache[checkpointName] = normalizeRawJSON(state)
+		switch status {
+		case "event_timeout":
+			taskCtx.eventCache[checkpointName] = nil
+		case "event_payload":
+			if state == nil {
+				return nil, fmt.Errorf("absurd: recorded event payload for %q is SQL NULL", checkpointName)
+			}
+			taskCtx.eventCache[checkpointName] = normalizeRawJSON(state)
+		default:
+			taskCtx.checkpointCache[checkpointName] = normalizeRawJSON(state)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -378,6 +392,16 @@ func AwaitEvent[T any](ctx context.Context, eventName string, options ...AwaitEv
 		stepName = "$awaitEvent:" + eventName
 	}
 	checkpointName := task.nextCheckpointName(stepName)
+	if raw, found := task.eventCache[checkpointName]; found {
+		if raw == nil {
+			return zero[T](), newTimeoutError(`timed out waiting for event %q`, eventName)
+		}
+		var value T
+		if err := unmarshalJSON(raw, &value); err != nil {
+			return zero[T](), err
+		}
+		return value, nil
+	}
 	var timeoutSeconds any = nil
 	if opts.Timeout > 0 {
 		timeoutSeconds = durationSeconds(opts.Timeout)
