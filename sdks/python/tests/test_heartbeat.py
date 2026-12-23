@@ -95,6 +95,8 @@ def test_sync_heartbeat_on_failed_run_raises_failed_task(conn, queue_name):
     spawned = client.spawn("heartbeat-task", {"value": 1})
     task = client.claim_tasks(worker_id="worker", claim_timeout=60)[0]
 
+    # Preload while claimed. A failed run cannot create a fresh context.
+    ctx = _create_task_context(task["task_id"], conn, queue, task, claim_timeout=60)
     conn.execute(
         "SELECT absurd.fail_run(%s, %s, %s, %s, %s)",
         (
@@ -106,7 +108,9 @@ def test_sync_heartbeat_on_failed_run_raises_failed_task(conn, queue_name):
         ),
     )
 
-    ctx = _create_task_context(task["task_id"], conn, queue, task, claim_timeout=60)
+    with pytest.raises(psycopg.DatabaseError) as lost:
+        _create_task_context(task["task_id"], conn, queue, task, claim_timeout=60)
+    assert lost.value.sqlstate == "AB004"
     with pytest.raises(FailedTask):
         ctx.heartbeat(30)
 
@@ -169,6 +173,10 @@ def test_async_heartbeat_on_failed_run_raises_failed_task(db_dsn, queue_name):
         task = tasks[0]
 
         assert client._conn is not None
+        # Preload while claimed. A failed run cannot create a fresh context.
+        ctx = await _create_async_task_context(
+            task["task_id"], client._conn, queue, task, claim_timeout=60
+        )
         await client._conn.execute(
             "SELECT absurd.fail_run(%s, %s, %s, %s, %s)",
             (
@@ -180,9 +188,11 @@ def test_async_heartbeat_on_failed_run_raises_failed_task(db_dsn, queue_name):
             ),
         )
 
-        ctx = await _create_async_task_context(
-            task["task_id"], client._conn, queue, task, claim_timeout=60
-        )
+        with pytest.raises(psycopg.DatabaseError) as lost:
+            await _create_async_task_context(
+                task["task_id"], client._conn, queue, task, claim_timeout=60
+            )
+        assert lost.value.sqlstate == "AB004"
         with pytest.raises(FailedTask):
             await ctx.heartbeat(30)
 

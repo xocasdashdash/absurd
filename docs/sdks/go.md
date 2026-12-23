@@ -623,6 +623,41 @@ if err := absurd.EmitEvent(
 }
 ```
 
+## Stable workflow IDs
+
+Use a queue-scoped ID to address a root task across attempts. For example,
+a webhook handler can atomically find or start a subscription and send it
+a deduplicated message.
+
+```go
+result, err := app.Spawn(ctx, "subscription", params, absurd.SpawnOptions{
+    QueueName: app.QueueName(),
+    WorkflowID: "subscription-123",
+    StartMessage: &absurd.WorkflowMessage{ID: "event-42", Payload: event},
+})
+```
+
+Omit StartMessage for a plain start. Concurrent starts resolve to the same
+task. The first successful start fixes the parameters, headers and options.
+A different task name or workflow header fails. SpawnResult.Created refers
+to task creation only. Reuse the same message ID and JSON on retries.
+SpawnTx also supports these options. In SQL use `absurd.start_workflow`.
+
+Use `app.LookupWorkflow(ctx, queue, id)` for the latest run and task state
+and `app.SendWorkflowMessage(ctx, queue, id, messageID, payload)` for delivery
+without creating a task. Inside the handler, `absurd.MustTaskContext(ctx).WorkflowID()`
+returns the ID or an empty string for anonymous tasks.
+
+IDs are case-sensitive, nonblank and at most 512 bytes. An empty Go ID
+selects anonymous spawning. Named starts cannot combine an idempotency key
+or child spawn. Retrying in place preserves the ID. Retrying as a new task
+is rejected. A terminal task remains discoverable and rejects new messages.
+After task cleanup, lookup returns sql.ErrNoRows and the ID stays reserved
+until queue deletion. Use an opaque new ID for a new business lifecycle.
+
+Apply the coordinated migration and upgrade workers before named starts.
+There is no backfill or continuation handoff in this version.
+
 ## Task inboxes
 
 For a sequence of messages to one task, send each with a producer-assigned

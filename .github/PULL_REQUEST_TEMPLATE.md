@@ -1,5 +1,10 @@
 Provide a brief description of the changes in this PR here.
 
+## SDK parity
+
+- [ ] For shared durable behavior, include Go, Python (sync and async) and JavaScript/TypeScript (ESM and CommonJS), or explain why a change is language-specific.
+- [ ] Document the APIs and verify equivalent replay and failure behavior in the affected SDKs.
+
 ## Contribution Agreement
 
 Please ensure this PR follows the guidelines in `CONTRIBUTING.md`.

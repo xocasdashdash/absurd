@@ -116,5 +116,12 @@ Tests use `absurd.fake_now` session variable to control time. See
 
 ## SDK Essentials
 
+Changes to shared durable behavior must ship with equivalent support in Go,
+Python (sync and async) and JavaScript/TypeScript (ESM and CommonJS). Explain
+any language-specific scope in the PR. Before merging, check that each SDK
+documents the contract and tests the relevant cases against PostgreSQL,
+including replay, retries, stale claims, cancellation and cleanup. When SDKs
+share persisted state, verify that another SDK can resume the same task.
+
 The goal for the SDKs is to be as simple as possible.  The TypeScript SDK is an attempt
 at this, but ideally one could have even lighter SDKs.

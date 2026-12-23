@@ -1,4 +1,4 @@
-# Absurd SDK for TypeScript
+# Absurd SDK for JavaScript and TypeScript
 
 TypeScript SDK for [Absurd](https://github.com/earendil-works/absurd): a PostgreSQL-based durable task execution system.
 
@@ -11,6 +11,14 @@ Absurd is the simplest durable execution workflow system you can think of. It's 
 Durable execution (or durable workflows) is a way to run long-lived, reliable functions that can survive crashes, restarts, and network failures without losing state or duplicating work. Instead of running your logic in memory, a durable execution system decomposes a task into smaller pieces (step functions) and records every step and decision.
 
 ## Installation
+
+For the workflow ID and inbox APIs in this fork, build the package from
+the fork checkout with `cd sdks/typescript && npm ci && npm pack`. Install
+the resulting tarball in the consuming project. JavaScript callers can
+use `import { Absurd } from "absurd-sdk"` or
+`const { Absurd } = require("absurd-sdk")`.
+
+For the published upstream package, run the following command.
 
 ```bash
 npm install absurd-sdk
@@ -94,6 +102,58 @@ await app.spawn("order-fulfillment", {
 If the task is not registered in this process, pass `options.queue` explicitly.
 For unregistered tasks, defaults from `registerTask(...)` are unavailable;
 spawn options (or client defaults) are used.
+
+## Same-queue child tasks
+
+Register `train_model` on the parent queue. Give each child a stable step name
+(`training` here). The child and its link to the parent are created atomically.
+Replaying the same step reuses that child.
+
+```ts
+app.registerTask({ name: "pipeline" }, async (params, ctx) => {
+  const child = await ctx.spawnChild("training", "train_model", params);
+  const outcome = await ctx.awaitChild(child.taskID);
+  if (outcome.state === "completed") return outcome.result;
+  return { training: outcome.state };
+});
+```
+
+Joining a pending child suspends the parent and frees the worker slot. The
+first terminal snapshot survives child cleanup while the parent remains.
+Check `state` for `completed`, `failed` or `cancelled`. A failed child exposes
+`failure`. The parent decides how to handle it. Cancelling the parent does
+not automatically cancel the child. Use `ctx.awaitTaskResult` for cross-queue waits.
+
+## Stable workflow IDs and task inboxes
+
+These APIs require this fork's workflow identity migration and matching
+workers. Existing tasks remain anonymous. No backfill is required.
+
+```javascript
+app.registerTask({ name: "subscription" }, async (params, ctx) => {
+  const update = await ctx.receiveMessage("first-update");
+  return { subscription: ctx.workflowID, update: update.payload };
+});
+
+const started = await app.spawn("subscription", {}, {
+  workflowID: "subscription-123",
+  startMessage: { id: "event-1", payload: { plan: "premium" } },
+});
+const current = await app.lookupWorkflow("subscription-123");
+```
+
+Lookup returns `taskID`, `runID`, `attempt` and `state`, or `null` if missing.
+Anonymous handlers see `ctx.workflowID === null`.
+
+Use `app.sendWorkflowMessage(workflowID, messageID, payload)` or
+`app.sendMessage(taskID, messageID, payload)` to send without starting
+a task. Supply a final queue name to override the client's default queue.
+Use strings for payload integers outside JavaScript's safe integer range.
+
+Retry sends with the same message ID and payload. Give each receive a
+distinct stable step name. A workflow ID stays reserved until the queue
+is dropped, including after task cleanup. See the fork's SDK guide for
+retention and replay semantics.
 
 ## Task Result Snapshots
 

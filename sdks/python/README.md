@@ -18,6 +18,10 @@ and records every step and decision.
 
 ## Installation
 
+For workflow IDs and inboxes, install the matching fork checkout with
+`uv add /path/to/absurd/sdks/python`. The published upstream package
+uses the following command.
+
 ```bash
 uv add absurd-sdk
 ```
@@ -176,6 +180,62 @@ Both `Absurd` and `AsyncAbsurd` accept a `json_module` argument. Pass a module
 or object with synchronous `dumps` and `loads` methods to customize how the SDK
 handles task parameters, results, checkpoints and events. By default the SDK
 uses Python's `json` module and the connection's JSON decoder.
+
+## Same-queue child tasks
+
+Register `train_model` on the parent queue. Give each child a stable step name
+(`training` here). The child and its link to the parent are created atomically.
+Replaying the same step reuses that child.
+
+```python
+@app.register_task("pipeline")
+def pipeline(params, ctx):
+    child = ctx.spawn_child("training", "train_model", params)
+    outcome = ctx.await_child(child["task_id"])
+    if outcome.state == "completed":
+        return outcome.result
+    return {"training": outcome.state}
+```
+
+With `AsyncAbsurd`, use `await ctx.spawn_child(...)` and `await ctx.await_child(...)`.
+
+Joining a pending child suspends the parent and frees the worker slot. The
+first terminal snapshot survives child cleanup while the parent remains.
+Check `state` for `completed`, `failed` or `cancelled`. A failed child exposes
+`failure`. The parent decides how to handle it. Cancelling the parent does
+not automatically cancel the child. Use `ctx.await_task_result` for cross-queue waits.
+
+## Stable workflow IDs and task inboxes
+
+These APIs require this fork's workflow identity migration and matching
+workers. Existing tasks remain anonymous. No backfill is required.
+
+```python
+@app.register_task("subscription")
+def subscription(params, ctx):
+    update = ctx.receive_message("first-update")
+    return {"subscription": ctx.workflow_id, "update": update["payload"]}
+
+started = app.spawn(
+    "subscription", {}, workflow_id="subscription-123",
+    start_message={"id": "event-1", "payload": {"plan": "premium"}},
+)
+current = app.lookup_workflow("subscription-123")
+```
+
+With `AsyncAbsurd`, await each client operation and use
+`await ctx.receive_message("first-update")` inside the async handler.
+Lookup returns a dictionary with `task_id`, `run_id`, `attempt` and `state`,
+or `None` if missing. Anonymous handlers see `ctx.workflow_id == None`.
+
+Use `app.send_workflow_message(workflow_id, message_id, payload)` or
+`app.send_message(task_id, message_id, payload)` to send without starting
+a task. Supply `queue_name` to override the client's default queue.
+
+Retry sends with the same message ID and payload. Give each receive a
+distinct stable step name. A workflow ID stays reserved until the queue
+is dropped, including after task cleanup. See the fork's SDK guide for
+retention and replay semantics.
 
 ## Task Result Snapshots
 

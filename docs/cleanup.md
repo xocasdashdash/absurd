@@ -66,6 +66,12 @@ to `absurd.inbox_messages`, including unread messages. This ends the producer
 deduplication window. The task cleanup limit counts tasks, so a large inbox
 can increase work per cleanup batch.
 
+Named workflows retain a reservation in `absurd.workflow_identities` after
+task cleanup. The task UUID and workflow ID remain until queue deletion.
+Use opaque IDs without personal information. Budget one row and two index
+entries per ID. An old producer retry cannot restart a cleaned workflow.
+Dropping and recreating the queue resets that protection.
+
 ## Partitioned Queue Lifecycle
 
 For partitioned queues, cleanup is only one piece of retention.
