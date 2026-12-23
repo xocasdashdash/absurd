@@ -181,6 +181,30 @@ or object with synchronous `dumps` and `loads` methods to customize how the SDK
 handles task parameters, results, checkpoints and events. By default the SDK
 uses Python's `json` module and the connection's JSON decoder.
 
+## Same-queue child tasks
+
+Register `train_model` on the parent queue. Give each child a stable step name
+(`training` here). The child and its link to the parent are created atomically.
+Replaying the same step reuses that child.
+
+```python
+@app.register_task("pipeline")
+def pipeline(params, ctx):
+    child = ctx.spawn_child("training", "train_model", params)
+    outcome = ctx.await_child(child["task_id"])
+    if outcome.state == "completed":
+        return outcome.result
+    return {"training": outcome.state}
+```
+
+With `AsyncAbsurd`, use `await ctx.spawn_child(...)` and `await ctx.await_child(...)`.
+
+Joining a pending child suspends the parent and frees the worker slot. The
+first terminal snapshot survives child cleanup while the parent remains.
+Check `state` for `completed`, `failed` or `cancelled`. A failed child exposes
+`failure`. The parent decides how to handle it. Cancelling the parent does
+not automatically cancel the child. Use `ctx.await_task_result` for cross-queue waits.
+
 ## Stable workflow IDs and task inboxes
 
 These APIs require this fork's workflow identity migration and matching

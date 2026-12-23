@@ -54,6 +54,18 @@ export interface SpawnOptions {
   idempotencyKey?: string;
 }
 
+export type ChildOptions = Pick<
+  SpawnOptions,
+  "maxAttempts" | "retryStrategy" | "headers" | "cancellation"
+>;
+
+type SpawnChild = (
+  stepName: string,
+  taskName: string,
+  params: unknown,
+  options: ChildOptions,
+) => Promise<SpawnResult>;
+
 export type QueueStorageMode = "unpartitioned" | "partitioned";
 
 export type QueueDetachMode = "none" | "empty";
@@ -280,6 +292,19 @@ export type StepHandle<T = JsonValue> = {
     }
 );
 
+function childSnapshot(value: TaskResultSnapshot): TaskResultSnapshot {
+  switch (value.state) {
+    case "completed":
+      return { state: "completed", result: value.result };
+    case "failed":
+      return { state: "failed", failure: value.failure };
+    case "cancelled":
+      return { state: "cancelled" };
+    default:
+      throw new Error("Invalid child outcome");
+  }
+}
+
 export class TaskContext {
   private stepNameCounter: Map<string, number> = new Map();
   private readonly log: Log;
@@ -291,6 +316,9 @@ export class TaskContext {
   private readonly task: ClaimedTask;
   /** Stable queue-scoped identity, or null for anonymous tasks. */
   readonly workflowID: string | null;
+  private readonly children = new Map<string, SpawnResult>();
+  private readonly outcomes = new Map<string, TaskResultSnapshot>();
+  private readonly spawnLinkedChild?: SpawnChild;
   private readonly inbox: Map<string, InboxMessage>;
   private readonly eventCache: Map<string, CheckpointRow>;
   private readonly checkpointCache: Map<string, JsonValue>;
@@ -307,6 +335,7 @@ export class TaskContext {
     eventCache: Map<string, CheckpointRow>,
     workflowID: string | null,
     inbox: Map<string, InboxMessage>,
+    spawnLinkedChild: SpawnChild | undefined,
     claimTimeout: number,
     onLeaseExtended: (leaseSeconds: number) => void,
   ) {
@@ -319,6 +348,7 @@ export class TaskContext {
     this.eventCache = eventCache;
     this.workflowID = workflowID;
     this.inbox = inbox;
+    this.spawnLinkedChild = spawnLinkedChild;
     this.claimTimeout = claimTimeout;
     this.onLeaseExtended = onLeaseExtended;
   }
@@ -352,6 +382,7 @@ export class TaskContext {
   }
 
   static async create(args: {
+    spawnLinkedChild?: SpawnChild;
     log: Log;
     taskID: string;
     con: Queryable;
@@ -382,7 +413,7 @@ export class TaskContext {
         cache.set(row.checkpoint_name, row.state);
       }
     }
-    return new TaskContext(
+    const ctx = new TaskContext(
       log,
       taskID,
       con,
@@ -392,9 +423,73 @@ export class TaskContext {
       events,
       workflowID,
       inbox,
+      args.spawnLinkedChild,
       claimTimeout,
       onLeaseExtended,
     );
+    for (const row of result.rows) {
+      if (row.status !== "child_link") continue;
+      const link = row.state as unknown as {
+        task_id: string;
+        run_id: string;
+        outcome: TaskResultSnapshot;
+      };
+      ctx.children.set(row.checkpoint_name, {
+        taskID: link.task_id,
+        runID: link.run_id,
+        attempt: 1,
+        created: false,
+      });
+      ctx.outcomes.set(link.task_id, childSnapshot(link.outcome));
+    }
+    return ctx;
+  }
+
+  /** Spawn once per stable parent step on this queue. */
+  async spawnChild(
+    stepName: string,
+    taskName: string,
+    params: unknown,
+    options: ChildOptions = {},
+  ): Promise<SpawnResult> {
+    if (
+      "queue" in options ||
+      "workflowID" in options ||
+      "startMessage" in options ||
+      "idempotencyKey" in options
+    ) {
+      throw new Error(
+        "Child queue and identity are determined by the parent and step",
+      );
+    }
+    const cached = this.children.get(stepName);
+    if (cached) return { ...cached };
+    if (!this.spawnLinkedChild)
+      throw new Error("Child spawning requires a worker context");
+    return this.spawnLinkedChild(stepName, taskName, params, options);
+  }
+
+  /** Suspend until the child's first terminal outcome without occupying a worker. */
+  async awaitChild(childID: string): Promise<TaskResultSnapshot> {
+    const cached = this.outcomes.get(childID);
+    if (cached) return structuredClone(cached);
+    const { rows } = await this.con
+      .query<{ should_suspend: boolean; outcome: TaskResultSnapshot | null }>(
+        "SELECT should_suspend, outcome FROM absurd.await_child($1,$2,$3,$4,$5)",
+        [
+          this.queueName,
+          this.taskID,
+          this.runID,
+          this.task.claim_token ?? null,
+          childID,
+        ],
+      )
+      .catch((err) => {
+        throw mapTaskStateError(err);
+      });
+    if (rows[0]?.should_suspend) throw new SuspendTask();
+    if (!rows[0]?.outcome) throw new Error("Missing child outcome");
+    return childSnapshot(rows[0].outcome);
   }
 
   /** Bind the next envelope to a stable receive step, suspending if empty. */
@@ -978,6 +1073,15 @@ export class Absurd {
     params: P,
     options: SpawnOptions = {},
   ): Promise<SpawnResult> {
+    return this.spawnInternal(taskName, params, options);
+  }
+
+  private async spawnInternal(
+    taskName: string,
+    params: unknown,
+    options: SpawnOptions,
+    child?: { task: ClaimedTask; stepName: string },
+  ): Promise<SpawnResult> {
     const registration = this.registry.get(taskName);
     let queue: string | undefined;
     if (registration) {
@@ -1035,32 +1139,60 @@ export class Absurd {
       throw new Error("startMessage requires an ID and JSON payload");
     }
     const args = [
-      queue,
       taskName,
       JSON.stringify(params),
       JSON.stringify(normalizedOptions),
     ];
-    const result = await this.con.query<{
-      task_id: string;
-      run_id: string;
-      attempt: number;
-      created: boolean;
-    }>(
-      workflowID === undefined
-        ? "SELECT * FROM absurd.spawn_task($1,$2,$3,$4)"
-        : "SELECT * FROM absurd.start_workflow($1,$2,$3,$4,$5,$6,$7)",
-      workflowID === undefined
-        ? args
-        : [
-            queue,
-            workflowID,
-            ...args.slice(1),
-            startMessage?.id ?? null,
-            startMessage === undefined
-              ? null
-              : JSON.stringify(startMessage.payload),
-          ],
-    );
+    let query: string;
+    let values: unknown[];
+    if (child) {
+      if (
+        queue !== this.queueName ||
+        (effectiveOptions.queue !== undefined &&
+          effectiveOptions.queue !== queue) ||
+        workflowID !== undefined ||
+        startMessage !== undefined ||
+        effectiveOptions.idempotencyKey !== undefined
+      ) {
+        throw new Error(
+          "Child queue and identity are determined by the parent and step",
+        );
+      }
+      query = "SELECT * FROM absurd.spawn_child($1,$2,$3,$4,$5,$6,$7,$8)";
+      values = [
+        queue,
+        child.task.task_id,
+        child.task.run_id,
+        child.task.claim_token ?? null,
+        child.stepName,
+        ...args,
+      ];
+    } else if (workflowID !== undefined) {
+      query = "SELECT * FROM absurd.start_workflow($1,$2,$3,$4,$5,$6,$7)";
+      values = [
+        queue,
+        workflowID,
+        ...args,
+        startMessage?.id ?? null,
+        startMessage === undefined
+          ? null
+          : JSON.stringify(startMessage.payload),
+      ];
+    } else {
+      query = "SELECT * FROM absurd.spawn_task($1,$2,$3,$4)";
+      values = [queue, ...args];
+    }
+    const result = await this.con
+      .query<{
+        task_id: string;
+        run_id: string;
+        attempt: number;
+        created: boolean;
+      }>(query, values)
+      .catch((err) => {
+        if (child) throw mapTaskStateError(err);
+        throw err;
+      });
 
     if (result.rows.length === 0) {
       throw new Error("Failed to spawn task");
@@ -1484,6 +1616,13 @@ export class Absurd {
         task: task,
         claimTimeout,
         onLeaseExtended: scheduleLeaseTimers,
+        spawnLinkedChild: (stepName, name, params, options) =>
+          this.spawnInternal(
+            name,
+            params,
+            { ...options, queue: this.queueName },
+            { task, stepName },
+          ),
       });
     } catch (err) {
       if (isTaskStateTerminalError(mapTaskStateError(err))) return;

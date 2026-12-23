@@ -5,9 +5,9 @@ Absurd SDK for Python
 from __future__ import annotations
 
 import asyncio
-import copy
 import concurrent.futures
 import contextvars
+import copy
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import inspect
@@ -743,6 +743,13 @@ def _get_callable_name(fn: Callable[..., Any]) -> str:
     return getattr(fn, "__name__", repr(fn))
 
 
+def _child_snapshot(value: JsonValue) -> TaskResultSnapshot:
+    snapshot = _task_result_snapshot_from_json(value)
+    if not _is_terminal_task_state(snapshot.state):
+        raise ValueError("Invalid child outcome")
+    return snapshot
+
+
 def _load_execution_state(
     ctx: Union[TaskContext, AsyncTaskContext], rows: List[Dict[str, Any]]
 ) -> None:
@@ -757,6 +764,15 @@ def _load_execution_state(
         for row in rows
         if row["status"] in ("event_payload", "event_timeout")
     }
+    ctx._children = {}
+    ctx._outcomes = {}
+    for row in rows:
+        if row["status"] == "child_link":
+            link = row["state"]
+            ctx._children[row["checkpoint_name"]] = SpawnResult(
+                task_id=link["task_id"], run_id=link["run_id"], attempt=1, created=False
+            )
+            ctx._outcomes[link["task_id"]] = link["outcome"]
     ctx.workflow_id = next(
         (
             row["checkpoint_name"]
@@ -833,12 +849,15 @@ async def _create_async_task_context(
 class TaskContext:
     """Synchronous task execution context"""
 
+    _client: Absurd
     task_id: str
     _conn: Connection[Any]
     _queue_name: str
     _task: ClaimedTask
     _checkpoint_cache: Dict[str, JsonValue]
     workflow_id: Optional[str]
+    _children: dict[str, SpawnResult]
+    _outcomes: dict[str, JsonValue]
     _inbox: Dict[str, InboxMessage]
     _event_cache: Dict[str, tuple[str, JsonValue]]
     _codec: _JsonCodec
@@ -971,6 +990,58 @@ class TaskContext:
         if remaining_seconds > 0:
             self._schedule_run_after(remaining_seconds)
             raise SuspendTask()
+
+    def spawn_child(
+        self,
+        step_name: str,
+        task_name: str,
+        params: Any,
+        *,
+        max_attempts: int | None = None,
+        retry_strategy: RetryStrategy | None = None,
+        headers: JsonObject | None = None,
+        cancellation: CancellationPolicy | None = None,
+    ) -> SpawnResult:
+        """Create a same-queue child once per stable parent step."""
+        if step_name in self._children:
+            return self._children[step_name].copy()
+        options = SpawnOptions(queue=self.queue_name)
+        if max_attempts is not None:
+            options["max_attempts"] = max_attempts
+        if retry_strategy is not None:
+            options["retry_strategy"] = retry_strategy
+        if headers is not None:
+            options["headers"] = headers
+        if cancellation is not None:
+            options["cancellation"] = cancellation
+        with _task_state_exception_handling():
+            return self._client._spawn(
+                task_name, params, options, (self._task, step_name)
+            )
+
+    def await_child(self, child_id: str) -> TaskResultSnapshot:
+        """Suspend until the first terminal outcome, including failure or cancellation."""
+        if child_id in self._outcomes:
+            return _child_snapshot(copy.deepcopy(self._outcomes[child_id]))
+        cursor = self._conn.cursor(row_factory=dict_row)
+        self._codec.configure(cursor)
+        with _task_state_exception_handling():
+            cursor.execute(
+                "SELECT should_suspend, outcome FROM absurd.await_child(%s,%s,%s,%s,%s)",
+                (
+                    self.queue_name,
+                    self.task_id,
+                    self.run_id,
+                    self._task.get("claim_token"),
+                    child_id,
+                ),
+            )
+        row = cursor.fetchone()
+        if not row:
+            raise RuntimeError("Missing child outcome")
+        if row["should_suspend"]:
+            raise SuspendTask()
+        return _child_snapshot(row["outcome"])
 
     def receive_message(self, step_name: str) -> InboxMessage:
         """Bind the next FIFO envelope to this stable step, suspending if empty."""
@@ -1177,12 +1248,15 @@ class TaskContext:
 class AsyncTaskContext:
     """Asynchronous task execution context"""
 
+    _client: AsyncAbsurd
     task_id: str
     _conn: AsyncConnection[Any]
     _queue_name: str
     _task: ClaimedTask
     _checkpoint_cache: Dict[str, JsonValue]
     workflow_id: Optional[str]
+    _children: dict[str, SpawnResult]
+    _outcomes: dict[str, JsonValue]
     _inbox: Dict[str, InboxMessage]
     _event_cache: Dict[str, tuple[str, JsonValue]]
     _codec: _JsonCodec
@@ -1275,6 +1349,58 @@ class AsyncTaskContext:
         if remaining_seconds > 0:
             await self._schedule_run_after(remaining_seconds)
             raise SuspendTask()
+
+    async def spawn_child(
+        self,
+        step_name: str,
+        task_name: str,
+        params: Any,
+        *,
+        max_attempts: int | None = None,
+        retry_strategy: RetryStrategy | None = None,
+        headers: JsonObject | None = None,
+        cancellation: CancellationPolicy | None = None,
+    ) -> SpawnResult:
+        """Create a same-queue child once per stable parent step."""
+        if step_name in self._children:
+            return self._children[step_name].copy()
+        options = SpawnOptions(queue=self.queue_name)
+        if max_attempts is not None:
+            options["max_attempts"] = max_attempts
+        if retry_strategy is not None:
+            options["retry_strategy"] = retry_strategy
+        if headers is not None:
+            options["headers"] = headers
+        if cancellation is not None:
+            options["cancellation"] = cancellation
+        with _task_state_exception_handling():
+            return await self._client._spawn(
+                task_name, params, options, (self._task, step_name)
+            )
+
+    async def await_child(self, child_id: str) -> TaskResultSnapshot:
+        """Suspend until the first terminal outcome, including failure or cancellation."""
+        if child_id in self._outcomes:
+            return _child_snapshot(copy.deepcopy(self._outcomes[child_id]))
+        cursor = self._conn.cursor(row_factory=dict_row)
+        self._codec.configure(cursor)
+        with _task_state_exception_handling():
+            await cursor.execute(
+                "SELECT should_suspend, outcome FROM absurd.await_child(%s,%s,%s,%s,%s)",
+                (
+                    self.queue_name,
+                    self.task_id,
+                    self.run_id,
+                    self._task.get("claim_token"),
+                    child_id,
+                ),
+            )
+        row = await cursor.fetchone()
+        if not row:
+            raise RuntimeError("Missing child outcome")
+        if row["should_suspend"]:
+            raise SuspendTask()
+        return _child_snapshot(row["outcome"])
 
     async def receive_message(self, step_name: str) -> InboxMessage:
         """Bind the next FIFO envelope to this stable step, suspending if empty."""
@@ -1532,10 +1658,29 @@ class _AbsurdBase:
         params: Any,
         options: JsonObject,
         spawn_options: SpawnOptions,
+        child: tuple[ClaimedTask, str] | None,
     ) -> tuple[SQL, tuple[Any, ...]]:
         identity = spawn_options.get("workflow_id")
         message = spawn_options.get("start_message")
         args = (task_name, self._codec.dumps(params), json.dumps(options))
+        if child is not None:
+            task, step = child
+            if (
+                identity is not None
+                or message is not None
+                or spawn_options.get("idempotency_key") is not None
+            ):
+                raise ValueError("Child identity is scoped to the parent and step")
+            return SQL(
+                "SELECT task_id::text,run_id::text,attempt,created FROM absurd.spawn_child(%s,%s,%s,%s,%s,%s,%s,%s)"
+            ), (
+                queue,
+                task["task_id"],
+                task["run_id"],
+                task.get("claim_token"),
+                step,
+                *args,
+            )
         if identity is None:
             if message is not None:
                 raise ValueError("start_message requires workflow_id")
@@ -1793,6 +1938,15 @@ class Absurd(_AbsurdBase):
         if start_message is not None:
             spawn_options["start_message"] = start_message
 
+        return self._spawn(task_name, params, spawn_options)
+
+    def _spawn(
+        self,
+        task_name: str,
+        params: Any,
+        spawn_options: SpawnOptions,
+        child: tuple[ClaimedTask, str] | None = None,
+    ) -> SpawnResult:
         before_spawn = cast(Optional[BeforeSpawnHook], self._hooks.get("before_spawn"))
         if before_spawn is not None:
             spawn_options = before_spawn(task_name, params, spawn_options)
@@ -1806,9 +1960,11 @@ class Absurd(_AbsurdBase):
             cancellation=spawn_options.get("cancellation"),
             idempotency_key=spawn_options.get("idempotency_key"),
         )
+        if child is not None and actual_queue != self._queue_name:
+            raise ValueError("Child must use the parent queue")
         cursor = self._conn.cursor(row_factory=dict_row)
         query, args = self._spawn_query(
-            actual_queue, task_name, params, options, spawn_options
+            actual_queue, task_name, params, options, spawn_options, child
         )
         cursor.execute(query, args)
         row = cursor.fetchone()
@@ -2164,6 +2320,7 @@ class Absurd(_AbsurdBase):
                     claim_timeout,
                     self._codec,
                 )
+                ctx._client = self
         except _TerminalRunError:
             return
 
@@ -2413,6 +2570,16 @@ class AsyncAbsurd(_AbsurdBase):
         if start_message is not None:
             spawn_options["start_message"] = start_message
 
+        return await self._spawn(task_name, params, spawn_options)
+
+    async def _spawn(
+        self,
+        task_name: str,
+        params: Any,
+        spawn_options: SpawnOptions,
+        child: tuple[ClaimedTask, str] | None = None,
+    ) -> SpawnResult:
+        assert self._conn is not None
         before_spawn = self._hooks.get("before_spawn")
         if before_spawn is not None:
             hook_result = before_spawn(task_name, params, spawn_options)
@@ -2430,9 +2597,11 @@ class AsyncAbsurd(_AbsurdBase):
             cancellation=spawn_options.get("cancellation"),
             idempotency_key=spawn_options.get("idempotency_key"),
         )
+        if child is not None and actual_queue != self._queue_name:
+            raise ValueError("Child must use the parent queue")
         cursor = self._conn.cursor(row_factory=dict_row)
         query, args = self._spawn_query(
-            actual_queue, task_name, params, options, spawn_options
+            actual_queue, task_name, params, options, spawn_options, child
         )
         await cursor.execute(query, args)
         row = await cursor.fetchone()
@@ -2817,6 +2986,7 @@ class AsyncAbsurd(_AbsurdBase):
                     claim_timeout,
                     self._codec,
                 )
+                ctx._client = self
         except _TerminalRunError:
             return
 

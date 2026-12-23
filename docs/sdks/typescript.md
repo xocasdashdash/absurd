@@ -126,6 +126,27 @@ defaults).
 | `attempt` | `number` | Attempt number |
 | `created` | `boolean` | `false` if an existing task was returned |
 
+## Same-queue child tasks
+
+Register `train_model` on the parent queue. Give each child a stable step name
+(`training` here). The child and its link to the parent are created atomically.
+Replaying the same step reuses that child.
+
+```ts
+app.registerTask({ name: "pipeline" }, async (params, ctx) => {
+  const child = await ctx.spawnChild("training", "train_model", params);
+  const outcome = await ctx.awaitChild(child.taskID);
+  if (outcome.state === "completed") return outcome.result;
+  return { training: outcome.state };
+});
+```
+
+Joining a pending child suspends the parent and frees the worker slot. The
+first terminal snapshot survives child cleanup while the parent remains.
+Check `state` for `completed`, `failed` or `cancelled`. A failed child exposes
+`failure`. The parent decides how to handle it. Cancelling the parent does
+not automatically cancel the child. Use `ctx.awaitTaskResult` for cross-queue waits.
+
 ## Stable workflow IDs and task inboxes
 
 These APIs require this fork's workflow identity migration and matching
