@@ -22,7 +22,30 @@ export interface CancellationPolicy {
   maxDelay?: number;
 }
 
+export interface WorkflowMessage {
+  id: string;
+  payload: JsonValue;
+}
+
+export interface InboxMessage extends WorkflowMessage {
+  sequence: number;
+}
+
+export interface MessageReceipt {
+  sequence: number;
+  created: boolean;
+}
+
+export interface WorkflowExecution {
+  taskID: string;
+  runID: string;
+  attempt: number;
+  state: TaskResultState;
+}
+
 export interface SpawnOptions {
+  workflowID?: string;
+  startMessage?: WorkflowMessage;
   maxAttempts?: number;
   retryStrategy?: RetryStrategy;
   headers?: JsonObject;
@@ -97,8 +120,6 @@ interface CheckpointRow {
   checkpoint_name: string;
   state: JsonValue;
   status: string;
-  owner_run_id: string;
-  updated_at: Date;
 }
 
 export interface SpawnResult {
@@ -268,6 +289,9 @@ export class TaskContext {
   /** The name of the queue the task was claimed from. */
   readonly queueName: string;
   private readonly task: ClaimedTask;
+  /** Stable queue-scoped identity, or null for anonymous tasks. */
+  readonly workflowID: string | null;
+  private readonly inbox: Map<string, InboxMessage>;
   private readonly eventCache: Map<string, CheckpointRow>;
   private readonly checkpointCache: Map<string, JsonValue>;
   private readonly claimTimeout: number;
@@ -281,6 +305,8 @@ export class TaskContext {
     task: ClaimedTask,
     checkpointCache: Map<string, JsonValue>,
     eventCache: Map<string, CheckpointRow>,
+    workflowID: string | null,
+    inbox: Map<string, InboxMessage>,
     claimTimeout: number,
     onLeaseExtended: (leaseSeconds: number) => void,
   ) {
@@ -291,6 +317,8 @@ export class TaskContext {
     this.task = task;
     this.checkpointCache = checkpointCache;
     this.eventCache = eventCache;
+    this.workflowID = workflowID;
+    this.inbox = inbox;
     this.claimTimeout = claimTimeout;
     this.onLeaseExtended = onLeaseExtended;
   }
@@ -335,16 +363,22 @@ export class TaskContext {
     const { log, taskID, con, queueName, task, claimTimeout, onLeaseExtended } =
       args;
     const result = await con.query<CheckpointRow>(
-      `SELECT checkpoint_name, state, status, owner_run_id, updated_at
-       FROM absurd.get_task_checkpoint_states($1, $2, $3, $4)`,
+      `SELECT checkpoint_name, state, status
+       FROM absurd.get_task_execution_state($1, $2, $3, $4)`,
       [queueName, task.task_id, task.run_id, task.claim_token ?? null],
     );
     const cache = new Map<string, JsonValue>();
     const events = new Map<string, CheckpointRow>();
+    let workflowID: string | null = null;
+    const inbox = new Map<string, InboxMessage>();
     for (const row of result.rows) {
       if (row.status === "event_timeout" || row.status === "event_payload") {
         events.set(row.checkpoint_name, row);
-      } else {
+      } else if (row.status === "workflow_identity") {
+        workflowID = row.checkpoint_name;
+      } else if (row.status === "inbox_message") {
+        inbox.set(row.checkpoint_name, row.state as unknown as InboxMessage);
+      } else if (row.status === "committed") {
         cache.set(row.checkpoint_name, row.state);
       }
     }
@@ -356,9 +390,35 @@ export class TaskContext {
       task,
       cache,
       events,
+      workflowID,
+      inbox,
       claimTimeout,
       onLeaseExtended,
     );
+  }
+
+  /** Bind the next envelope to a stable receive step, suspending if empty. */
+  async receiveMessage(stepName: string): Promise<InboxMessage> {
+    const cached = this.inbox.get(stepName);
+    if (cached) return structuredClone(cached);
+    const result = await this.con
+      .query<{ should_suspend: boolean; message: InboxMessage | null }>(
+        `SELECT should_suspend, message FROM absurd.receive_message($1,$2,$3,$4,$5)`,
+        [
+          this.queueName,
+          this.taskID,
+          this.runID,
+          this.task.claim_token ?? null,
+          stepName,
+        ],
+      )
+      .catch((err) => {
+        throw mapTaskStateError(err);
+      });
+    const row = result.rows[0];
+    if (row?.should_suspend) throw new SuspendTask();
+    if (!row?.message) throw new Error("Missing inbox response");
+    return row.message;
   }
 
   /**
@@ -963,20 +1023,43 @@ export class Absurd {
 
     const normalizedOptions = normalizeSpawnOptions(effectiveOptions);
 
+    const { workflowID, startMessage } = effectiveOptions;
+    if (startMessage !== undefined && workflowID === undefined) {
+      throw new Error("startMessage requires workflowID");
+    }
+    if (
+      startMessage !== undefined &&
+      (typeof startMessage?.id !== "string" ||
+        startMessage.payload === undefined)
+    ) {
+      throw new Error("startMessage requires an ID and JSON payload");
+    }
+    const args = [
+      queue,
+      taskName,
+      JSON.stringify(params),
+      JSON.stringify(normalizedOptions),
+    ];
     const result = await this.con.query<{
       task_id: string;
       run_id: string;
       attempt: number;
       created: boolean;
     }>(
-      `SELECT task_id, run_id, attempt, created
-       FROM absurd.spawn_task($1, $2, $3, $4)`,
-      [
-        queue,
-        taskName,
-        JSON.stringify(params),
-        JSON.stringify(normalizedOptions),
-      ],
+      workflowID === undefined
+        ? "SELECT * FROM absurd.spawn_task($1,$2,$3,$4)"
+        : "SELECT * FROM absurd.start_workflow($1,$2,$3,$4,$5,$6,$7)",
+      workflowID === undefined
+        ? args
+        : [
+            queue,
+            workflowID,
+            ...args.slice(1),
+            startMessage?.id ?? null,
+            startMessage === undefined
+              ? null
+              : JSON.stringify(startMessage.payload),
+          ],
     );
 
     if (result.rows.length === 0) {
@@ -990,6 +1073,72 @@ export class Absurd {
       attempt: row.attempt,
       created: row.created,
     };
+  }
+
+  /** Resolve the retained task and latest attempt, including terminal tasks. */
+  async lookupWorkflow(
+    workflowID: string,
+    queueName?: string,
+  ): Promise<WorkflowExecution | null> {
+    const { rows } = await this.con.query<{
+      task_id: string;
+      run_id: string;
+      attempt: number;
+      state: TaskResultState;
+    }>("SELECT * FROM absurd.lookup_workflow($1,$2)", [
+      validateQueueName(queueName ?? this.queueName),
+      workflowID,
+    ]);
+    const row = rows[0];
+    return row
+      ? {
+          taskID: row.task_id,
+          runID: row.run_id,
+          attempt: row.attempt,
+          state: row.state,
+        }
+      : null;
+  }
+
+  /** Send to an existing task UUID. Reuse the same message ID on retry. */
+  async sendMessage(
+    taskID: string,
+    messageID: string,
+    payload: JsonValue = null,
+    queueName?: string,
+  ): Promise<MessageReceipt> {
+    return this.deliver(false, taskID, messageID, payload, queueName);
+  }
+
+  /** Send by stable workflow ID without creating a task. */
+  async sendWorkflowMessage(
+    workflowID: string,
+    messageID: string,
+    payload: JsonValue = null,
+    queueName?: string,
+  ): Promise<MessageReceipt> {
+    return this.deliver(true, workflowID, messageID, payload, queueName);
+  }
+
+  private async deliver(
+    named: boolean,
+    target: string,
+    messageID: string,
+    payload: JsonValue,
+    queueName?: string,
+  ): Promise<MessageReceipt> {
+    const { rows } = await this.con.query<{ seq: string; created: boolean }>(
+      named
+        ? "SELECT * FROM absurd.send_workflow_message($1,$2,$3,$4)"
+        : "SELECT * FROM absurd.send_message($1,$2,$3,$4)",
+      [
+        validateQueueName(queueName ?? this.queueName),
+        target,
+        messageID,
+        JSON.stringify(payload),
+      ],
+    );
+    return { sequence: Number(rows[0].seq), created: rows[0].created };
   }
 
   /**

@@ -4,9 +4,9 @@ This contains the changes between releases.
 
 # Unreleased
 
-* Added queue-scoped workflow IDs, atomic send-or-start and lookup for SQL and Go. Upgrade the schema and workers together before using named workflows. Existing tasks remain anonymous.
+* Added queue-scoped workflow IDs, atomic send-or-start and lookup for SQL, Go, Python (sync and async), and JavaScript/TypeScript. Upgrade the schema and workers together before using named workflows. Existing tasks remain anonymous.
 
-* Added task-scoped FIFO inboxes with deduplicated sends, replayable receives and transactional wakeups in PostgreSQL and Go. Apply the SQL migration before upgrading workers. No inbox backfill is required.
+* Added task-scoped FIFO inboxes with deduplicated sends, replayable receives and transactional wakeups in PostgreSQL, Go, Python and JavaScript/TypeScript. Apply the SQL migration before upgrading workers. No inbox backfill is required.
 
 * Added same-queue transactional child spawns and joins for SQL and Go. Upgrade the SQL functions before starting new Go workers. Existing unrelated tasks need no backfill.
 

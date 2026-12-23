@@ -138,10 +138,54 @@ retry/cancellation come from explicit spawn options (or client defaults).
 | `queue` | `str` | Target queue (required for unregistered tasks; must match registration if registered) |
 | `cancellation` | `CancellationPolicy` | Auto-cancellation policy |
 | `idempotency_key` | `str` | Dedup key |
+| `workflow_id` | `str` | Stable business ID within this queue |
+| `start_message` | `WorkflowMessage` | Atomic send-or-start with an `id` and `payload` |
 
 ### `SpawnResult`
 
-A `TypedDict` with fields: `task_id`, `run_id`, `attempt`.
+A `TypedDict` with `task_id`, `run_id`, `attempt` and `created`.
+
+## Stable workflow IDs and task inboxes
+
+These APIs require this fork's workflow identity migration and matching
+workers. Existing tasks remain anonymous. No backfill is required.
+
+```python
+@app.register_task("subscription")
+def subscription(params, ctx):
+    update = ctx.receive_message("first-update")
+    return {"subscription": ctx.workflow_id, "update": update["payload"]}
+
+started = app.spawn(
+    "subscription", {}, workflow_id="subscription-123",
+    start_message={"id": "event-1", "payload": {"plan": "premium"}},
+)
+current = app.lookup_workflow("subscription-123")
+```
+
+With `AsyncAbsurd`, await each client operation and use
+`await ctx.receive_message("first-update")` inside the async handler.
+Lookup returns a dictionary with `task_id`, `run_id`, `attempt` and `state`,
+or `None` if missing. Anonymous handlers see `ctx.workflow_id == None`.
+
+Use `app.send_workflow_message(workflow_id, message_id, payload)` or
+`app.send_message(task_id, message_id, payload)` to send without starting
+a task. Supply `queue_name` to override the client's default queue.
+
+Each task has one ordered inbox. An empty receive suspends indefinitely.
+Use a distinct deterministic step name per receive. Replay reuses the
+original envelope (`id`, `sequence`, `payload`). Reuse a producer message ID
+only to retry the same JSON payload. A send receipt contains `sequence` and
+`created`. A successful send confirms storage only.
+
+The first start fixes task inputs. Later starts reuse the task, including
+after completion. The spawn flag `created` describes task creation.
+Omit the start message for a plain start. A different task name or workflow
+header fails. Do not combine workflow IDs and idempotency keys. IDs are
+case-sensitive, nonblank and limited to 512 bytes. New messages require an
+active target. Task cleanup deletes the inbox and leaves the workflow ID
+reserved until queue deletion. Use opaque IDs and bound message counts
+because replay preloads consumed envelopes.
 
 ## Task Results
 

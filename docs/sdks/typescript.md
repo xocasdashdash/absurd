@@ -114,6 +114,8 @@ defaults).
 | `queue` | `string` | Target queue (required for unregistered tasks; must match registration if registered) |
 | `cancellation` | `CancellationPolicy` | Auto-cancellation policy |
 | `idempotencyKey` | `string` | Dedup key (existing task returned if key matches) |
+| `workflowID` | `string` | Stable business ID within this queue |
+| `startMessage` | `WorkflowMessage` | Atomic send-or-start with an `id` and `payload` |
 
 ### `SpawnResult`
 
@@ -122,7 +124,48 @@ defaults).
 | `taskID` | `string` | Unique task identifier (UUIDv7) |
 | `runID` | `string` | Current run identifier |
 | `attempt` | `number` | Attempt number |
-| `created` | `boolean` | `false` if an existing task was returned (idempotency) |
+| `created` | `boolean` | `false` if an existing task was returned |
+
+## Stable workflow IDs and task inboxes
+
+These APIs require this fork's workflow identity migration and matching
+workers. Existing tasks remain anonymous. No backfill is required.
+
+```javascript
+app.registerTask({ name: "subscription" }, async (params, ctx) => {
+  const update = await ctx.receiveMessage("first-update");
+  return { subscription: ctx.workflowID, update: update.payload };
+});
+
+const started = await app.spawn("subscription", {}, {
+  workflowID: "subscription-123",
+  startMessage: { id: "event-1", payload: { plan: "premium" } },
+});
+const current = await app.lookupWorkflow("subscription-123");
+```
+
+Lookup returns `taskID`, `runID`, `attempt` and `state`, or `null` if missing.
+Anonymous handlers see `ctx.workflowID === null`.
+
+Use `app.sendWorkflowMessage(workflowID, messageID, payload)` or
+`app.sendMessage(taskID, messageID, payload)` to send without starting
+a task. Supply a final queue name to override the client's default queue.
+Use strings for payload integers outside JavaScript's safe integer range.
+
+Each task has one ordered inbox. An empty receive suspends indefinitely.
+Use a distinct deterministic step name per receive. Replay reuses the
+original envelope (`id`, `sequence`, `payload`). Reuse a producer message ID
+only to retry the same JSON payload. A send receipt contains `sequence` and
+`created`. A successful send confirms storage only.
+
+The first start fixes task inputs. Later starts reuse the task, including
+after completion. The spawn flag `created` describes task creation.
+Omit the start message for a plain start. A different task name or workflow
+header fails. Do not combine workflow IDs and idempotency keys. IDs are
+case-sensitive, nonblank and limited to 512 bytes. New messages require an
+active target. Task cleanup deletes the inbox and leaves the workflow ID
+reserved until queue deletion. Use opaque IDs and bound message counts
+because replay preloads consumed envelopes.
 
 ## Task Results
 
