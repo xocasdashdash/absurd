@@ -17,7 +17,7 @@ func SpawnChild(ctx context.Context, stepName, taskName string, params any, opti
 		return SpawnResult{}, err
 	}
 	opts := first(options)
-	if opts.IdempotencyKey != "" {
+	if opts.IdempotencyKey != "" || opts.WorkflowID != "" || opts.StartMessage != nil {
 		return SpawnResult{}, errors.New("absurd: child identity is scoped to the parent and step")
 	}
 	if opts.QueueName != "" && opts.QueueName != parent.queueName {

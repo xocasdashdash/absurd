@@ -3352,6 +3352,108 @@ begin
 end;
 $$;
 
+-- An identity belongs to a queue incarnation. Task cleanup intentionally
+-- leaves the mapping reserved so a delayed start cannot recreate the task.
+create table if not exists absurd.workflow_identities (
+  queue_name text not null references absurd.queues(queue_name) on delete cascade,
+  workflow_id text collate "C" not null check (
+    workflow_id ~ '[^[:space:]]' and octet_length(workflow_id) <= 512
+  ),
+  task_id uuid not null,
+  primary key (queue_name, workflow_id),
+  unique (queue_name, task_id)
+);
+
+create or replace function absurd.lookup_workflow (p_queue_name text, p_workflow_id text)
+  returns table (task_id uuid, run_id uuid, attempt integer, state text)
+  language plpgsql stable
+as $$
+begin
+  perform absurd.validate_queue_name(p_queue_name);
+  return query execute format(
+    'select t.task_id, t.last_attempt_run, t.attempts, t.state
+       from absurd.workflow_identities i
+       join absurd.%I t on t.task_id = i.task_id
+      where i.queue_name = $1 and i.workflow_id = $2', 't_' || p_queue_name
+  ) using p_queue_name, p_workflow_id;
+end;
+$$;
+
+create or replace function absurd.send_workflow_message (
+  p_queue_name text, p_workflow_id text, p_message_id text, p_payload jsonb
+)
+  returns table (seq bigint, created boolean)
+  language plpgsql
+as $$
+declare
+  v_task uuid;
+begin
+  select i.task_id into v_task from absurd.workflow_identities i
+   where i.queue_name = p_queue_name and i.workflow_id = p_workflow_id;
+  if not found then
+    raise exception 'Unknown workflow ID';
+  end if;
+  return query select * from absurd.send_message(p_queue_name, v_task, p_message_id, p_payload);
+end;
+$$;
+
+-- First start wins. The unique insert serializes competing creators. Only
+-- the winner spawns. Its temporary reservation is invisible until commit.
+create or replace function absurd.start_workflow (
+  p_queue_name text, p_workflow_id text, p_task_name text, p_params jsonb,
+  p_options jsonb default '{}', p_message_id text default null,
+  p_payload jsonb default null
+)
+  returns table (task_id uuid, run_id uuid, attempt integer, created boolean)
+  language plpgsql
+as $$
+declare
+  v_task uuid;
+  v_run uuid;
+  v_attempt integer;
+  v_created boolean;
+  v_type text;
+  v_key text;
+begin
+  perform absurd.validate_queue_name(p_queue_name);
+  if p_options ? 'idempotency_key' then
+    raise exception 'Workflow ID and idempotency key cannot be combined';
+  end if;
+  if (p_message_id is null) <> (p_payload is null) then
+    raise exception 'Provide message ID and JSON payload together';
+  end if;
+
+  insert into absurd.workflow_identities (queue_name, workflow_id, task_id)
+    values (p_queue_name, p_workflow_id, absurd.portable_uuidv7())
+    on conflict (queue_name, workflow_id) do nothing;
+  v_created := found;
+  if v_created then
+    select s.task_id, s.run_id, s.attempt into strict v_task, v_run, v_attempt
+      from absurd.spawn_task(p_queue_name, p_task_name, p_params, p_options) s;
+    update absurd.workflow_identities i set task_id = v_task
+      where i.queue_name = p_queue_name and i.workflow_id = p_workflow_id;
+  else
+    execute format(
+      'select t.task_id, t.last_attempt_run, t.attempts, t.task_name, t.headers->>''workflow''
+         from absurd.workflow_identities i
+         join absurd.%I t on t.task_id = i.task_id
+        where i.queue_name = $1 and i.workflow_id = $2', 't_' || p_queue_name
+    ) into v_task, v_run, v_attempt, v_type, v_key using p_queue_name, p_workflow_id;
+    if v_task is null then
+      raise exception 'Workflow ID reserved after task cleanup';
+    end if;
+    if v_type is distinct from p_task_name
+       or v_key is distinct from (p_options->'headers'->>'workflow') then
+      raise exception 'Workflow ID already bound to another workflow type';
+    end if;
+  end if;
+  if p_message_id is not null then
+    perform absurd.send_message(p_queue_name, v_task, p_message_id, p_payload);
+  end if;
+  return query select v_task, v_run, v_attempt, v_created;
+end;
+$$;
+
 -- A single fenced preload lets SDKs replay completed futures with no SQL
 -- per spawn or await. Keep link names separate from ordinary checkpoint keys.
 create or replace function absurd.get_task_execution_state (
@@ -3373,5 +3475,141 @@ as $$
   select m.consumed_by, jsonb_build_object('id', m.message_id, 'sequence', m.seq,
                                           'payload', m.payload), 'inbox_message'
     from absurd.inbox_messages m
-   where m.queue_name = $1 and m.task_id = $2 and m.consumed_by is not null;
+   where m.queue_name = $1 and m.task_id = $2 and m.consumed_by is not null
+  union all
+  select i.workflow_id, 'null'::jsonb, 'workflow_identity'
+    from absurd.workflow_identities i
+   where i.queue_name = $1 and i.task_id = $2;
+$$;
+
+create or replace function absurd.retry_task (
+  p_queue_name text,
+  p_task_id uuid,
+  p_options jsonb default '{}'::jsonb
+)
+  returns table (
+    task_id uuid,
+    run_id uuid,
+    attempt integer,
+    created boolean
+  )
+  language plpgsql
+as $$
+declare
+  v_now timestamptz := absurd.current_time();
+  v_spawn_new boolean := false;
+  v_requested_max_attempts integer;
+
+  v_task_name text;
+  v_params jsonb;
+  v_headers jsonb;
+  v_retry_strategy jsonb;
+  v_task_max_attempts integer;
+  v_cancellation jsonb;
+  v_task_attempts integer;
+  v_task_state text;
+
+  v_new_run_id uuid;
+  v_new_attempt integer;
+  v_spawn_options jsonb;
+begin
+  if p_options is not null then
+    if p_options ? 'spawn_new' then
+      v_spawn_new := coalesce((p_options->>'spawn_new')::boolean, false);
+    end if;
+    if p_options ? 'max_attempts' then
+      v_requested_max_attempts := (p_options->>'max_attempts')::int;
+      if v_requested_max_attempts is not null and v_requested_max_attempts < 1 then
+        raise exception 'max_attempts must be >= 1';
+      end if;
+    end if;
+  end if;
+
+  execute format(
+    'select task_name,
+            params,
+            headers,
+            retry_strategy,
+            max_attempts,
+            cancellation,
+            attempts,
+            state
+       from absurd.%I
+      where task_id = $1
+      for update',
+    't_' || p_queue_name
+  )
+  into v_task_name,
+       v_params,
+       v_headers,
+       v_retry_strategy,
+       v_task_max_attempts,
+       v_cancellation,
+       v_task_attempts,
+       v_task_state
+  using p_task_id;
+
+  if v_task_state is null then
+    raise exception 'Task "%" not found in queue "%"', p_task_id, p_queue_name;
+  end if;
+
+  if v_task_state <> 'failed' then
+    raise exception 'Task "%" is not currently failed in queue "%"', p_task_id, p_queue_name;
+  end if;
+
+  if v_spawn_new and exists (
+    select 1 from absurd.workflow_identities i
+     where i.queue_name = p_queue_name and i.task_id = p_task_id
+  ) then
+    raise exception 'Retry a named workflow in place or start with a new workflow ID';
+  end if;
+
+  if v_spawn_new then
+    v_spawn_options := jsonb_strip_nulls(jsonb_build_object(
+      'headers', v_headers,
+      'retry_strategy', v_retry_strategy,
+      'max_attempts', coalesce(v_requested_max_attempts, v_task_max_attempts),
+      'cancellation', v_cancellation
+    ));
+
+    return query
+      select s.task_id, s.run_id, s.attempt, s.created
+        from absurd.spawn_task(p_queue_name, v_task_name, v_params, v_spawn_options) s;
+    return;
+  end if;
+
+  if v_requested_max_attempts is null then
+    v_requested_max_attempts := coalesce(v_task_max_attempts, v_task_attempts) + 1;
+  end if;
+
+  if v_requested_max_attempts <= v_task_attempts then
+    raise exception 'max_attempts (%) must be greater than current attempts (%)',
+      v_requested_max_attempts,
+      v_task_attempts;
+  end if;
+
+  v_new_run_id := absurd.portable_uuidv7();
+  v_new_attempt := v_task_attempts + 1;
+
+  execute format(
+    'insert into absurd.%I (run_id, task_id, attempt, state, available_at, wake_event, event_payload, result, failure_reason)
+     values ($1, $2, $3, ''pending'', $4, null, null, null, null)',
+    'r_' || p_queue_name
+  )
+  using v_new_run_id, p_task_id, v_new_attempt, v_now;
+
+  execute format(
+    'update absurd.%I
+        set state = ''pending'',
+            attempts = greatest(attempts, $2),
+            max_attempts = $3,
+            last_attempt_run = $4,
+            cancelled_at = null
+      where task_id = $1',
+    't_' || p_queue_name
+  )
+  using p_task_id, v_new_attempt, v_requested_max_attempts, v_new_run_id;
+
+  return query select p_task_id, v_new_run_id, v_new_attempt, false;
+end;
 $$;

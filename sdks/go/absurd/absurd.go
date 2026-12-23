@@ -97,6 +97,10 @@ type CancellationPolicy struct {
 
 // SpawnOptions configure spawning.
 type SpawnOptions struct {
+	// WorkflowID is queue-scoped. Empty means anonymous. Incompatible with IdempotencyKey.
+	WorkflowID string
+	// StartMessage enables atomic send-or-start for a named workflow.
+	StartMessage   *WorkflowMessage
 	QueueName      string
 	MaxAttempts    int
 	RetryStrategy  *RetryStrategy
@@ -359,6 +363,10 @@ func cloneRetryStrategy(strategy *RetryStrategy) *RetryStrategy {
 
 func cloneSpawnOptions(opts SpawnOptions) SpawnOptions {
 	cloned := opts
+	if opts.StartMessage != nil {
+		msg := *opts.StartMessage
+		cloned.StartMessage = &msg
+	}
 	cloned.Headers = cloneMap(opts.Headers)
 	cloned.RetryStrategy = cloneRetryStrategy(opts.RetryStrategy)
 	cloned.Cancellation = cloneCancellationPolicy(opts.Cancellation)
@@ -717,8 +725,25 @@ func (c *Client) spawn(ctx context.Context, queryer Querier, parent *TaskContext
 		return SpawnResult{}, err
 	}
 
+	if opts.StartMessage != nil && opts.WorkflowID == "" {
+		return SpawnResult{}, fmt.Errorf("start message requires a workflow ID")
+	}
 	var row *sql.Row
-	if parent == nil {
+	if opts.WorkflowID != "" {
+		if parent != nil || opts.IdempotencyKey != "" {
+			return SpawnResult{}, fmt.Errorf("workflow ID cannot be combined with a child spawn or idempotency key")
+		}
+		var id, payload any
+		if msg := opts.StartMessage; msg != nil {
+			raw, err := marshalJSON(msg.Payload)
+			if err != nil {
+				return SpawnResult{}, err
+			}
+			id, payload = msg.ID, string(raw)
+		}
+		row = queryer.QueryRowContext(ctx, `select task_id,run_id,attempt,created
+ from absurd.start_workflow($1,$2,$3,$4,$5,$6,$7)`, validatedQueue, opts.WorkflowID, taskName, string(paramsRaw), string(spawnOptsRaw), id, payload)
+	} else if parent == nil {
 		row = queryer.QueryRowContext(ctx, `SELECT task_id, run_id, attempt, created
        FROM absurd.spawn_task($1, $2, $3, $4)`, validatedQueue, taskName, string(paramsRaw), string(spawnOptsRaw))
 	} else {

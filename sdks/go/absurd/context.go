@@ -20,6 +20,7 @@ type TaskContext struct {
 	client       *Client
 	queueName    string
 	taskID       string
+	workflowID   string
 	claim        runClaim
 	taskName     string
 	attempt      int
@@ -87,6 +88,8 @@ func newTaskContext(parent context.Context, client *Client, queueName string, ta
 			return nil, err
 		}
 		switch status {
+		case "workflow_identity":
+			taskCtx.workflowID = checkpointName
 		case "inbox_message":
 			taskCtx.inbox[checkpointName] = json.RawMessage(state)
 		case "child_link":
@@ -135,6 +138,9 @@ func decodeTaskHeaders(raw json.RawMessage) (map[string]any, error) {
 	}
 	return headers, nil
 }
+
+// WorkflowID returns the stable queue-scoped ID, or empty for anonymous tasks.
+func (t *TaskContext) WorkflowID() string { return t.workflowID }
 
 func (t *TaskContext) TaskID() string    { return t.taskID }
 func (t *TaskContext) RunID() string     { return t.claim.runID }
